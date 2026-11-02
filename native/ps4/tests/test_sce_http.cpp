@@ -195,8 +195,8 @@ int main() {
           "GET: the body read in pieces, and a header block without a status line keeps its first header");
     check(heard("template JobeesLair/test (PS4)") && heard("https option 0x00000080") &&
               heard("request 0 on 102 https://api.example.org/v1/status?a=1 0") && heard("header Accept=application/json mode 0") &&
-              heard("header Range=bytes=5- mode 0") && heard("redirects 1"),
-          "GET: the agent says PS4, SNI is on, and the app's headers go as given");
+              heard("header Range=bytes=5- mode 0") && heard("redirects 0"),
+          "GET: the agent says PS4, SNI is on, the app's headers go as given, and the library follows no redirect itself");
   }
   {
     reset();
@@ -295,6 +295,47 @@ int main() {
     auto x = get("https://files.example.org/big");
     const bool ok = client.perform(x, [](const char*, std::size_t) { return false; });
     check(ok && x.stopped && reads == 1 && heard("close 102"), "a sink that stops: one piece read, the connection let go");
+  }
+  {
+    reset();
+    sce_http::Client client;
+    answers.push_back({0, 302, "Location: https://dn1.example.org/0/items/x/Game%20-%20[EU].pkg\r\nContent-Length: 5\r\n", 0, 5, "moved"});
+    answers.push_back({0, 200, "Content-Length: 4\r\n", 0, 4, "game"});
+    auto x = get("https://archive.example.org/download/x/Game%20-%20[EU]%20[1.02].pkg");
+    const bool ok = client.perform(x, keep);
+    check(ok && x.status == 200 && body == "game" && x.header("location").empty() && x.content_length == 4 &&
+              heard("request 0 on 102 https://archive.example.org/download/x/Game%20-%20%5BEU%5D%20%5B1.02%5D.pkg 0") &&
+              heard("connect 104 https://dn1.example.org/0/items/x/Game%20-%20%5BEU%5D.pkg") && !heard("close 102"),
+          "archive.org's [ and ]: escaped in the address and in its redirect, which is followed here; the first connection kept");
+  }
+  {
+    reset();
+    sce_http::Client client;
+    const std::string form = "a=1";
+    answers.push_back({0, 303, "Location: /done?id=7\r\n", 0, 0, ""});
+    answers.push_back({0, 200, "", 0, 2, "ok"});
+    auto x = get("https://api.example.org/v1/send");
+    x.method = "POST";
+    x.body = &form;
+    const bool ok = client.perform(x, keep);
+    check(ok && body == "ok" && x.method == "GET" && heard("request 1 on 102 https://api.example.org/v1/send 3") &&
+              heard("request 0 on 102 https://api.example.org/done?id=7 0"),
+          "a 303 after a POST: the address on the same server, fetched with GET on the same connection");
+  }
+  {
+    reset();
+    sce_http::Client client;
+    answers.push_back({0, 302, "Location: https://other.example.org/file\r\n", 0, 0, ""});
+    auto x = get("https://api.example.org/private");
+    x.follow_redirects = false;
+    const bool ok = client.perform(x, keep);
+    check(ok && x.status == 302 && x.header("location") == "https://other.example.org/file" &&
+              !heard("connect 104 https://other.example.org/file"),
+          "a redirect not to follow (the app's own headers): the answer as it came");
+    reset();
+    for (int i = 0; i < 6; ++i) answers.push_back({0, 302, "Location: https://loop.example.org/again\r\n", 0, 0, ""});
+    auto y = get("https://loop.example.org/start");
+    check(!client.perform(y, keep) && y.error == "too many redirects" && !y.transient, "past five redirects: a failure, not tried again");
   }
   sce_http::stop();
   std::printf("%d passed, %d failed\n", passes, failures);

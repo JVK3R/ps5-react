@@ -162,6 +162,18 @@ JSValue begin(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, bool d
         !pieces(ctx, options, request) || !mirrors(ctx, options, request))
       return JS_ThrowTypeError(ctx, "%s %s: invalid download options; pieces must cover expectedBytes exactly without gaps or overlaps, and mirrors (at most 4 http(s) URLs) cannot be combined with pieces", call, path.c_str());
     request.connections = static_cast<unsigned>(connections);
+    // remoteOffset: a window of the server's file, expectedBytes long; crc32: the CRC-32 its bytes must have.
+    {
+      Value offset{ctx, JS_GetPropertyStr(ctx, options, "remoteOffset")}, crc{ctx, JS_GetPropertyStr(ctx, options, "crc32")};
+      std::uint64_t checksum = 0;
+      request.window = !JS_IsUndefined(offset.value);
+      request.has_crc32 = !JS_IsUndefined(crc.value);
+      if (!number_option(ctx, options, "remoteOffset", request.remote_offset, 0, 9007199254740991ULL) ||
+          !number_option(ctx, options, "crc32", checksum, 0, 0xFFFFFFFFULL) ||
+          (request.window && (!request.expected_bytes || !request.pieces.empty() || !request.mirrors.empty())))
+        return JS_ThrowTypeError(ctx, "%s %s: invalid remoteOffset/crc32; a window needs expectedBytes and no pieces or mirrors", call, path.c_str());
+      request.crc32 = static_cast<std::uint32_t>(checksum);
+    }
   } else {
     if (!string_option(ctx, options, "method", request.method, 16) ||
         !string_option(ctx, options, "body", request.body, 1024*1024) ||

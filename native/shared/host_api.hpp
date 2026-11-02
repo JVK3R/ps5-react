@@ -82,6 +82,8 @@
 //                                  a decoder-memory refusal its headers so far justify; partial files ok
 //   archives.inspectRanges(ranges) ABI v24; {kind, refusal, size, need}: a 7z's preflight on fetched byte
 //                                  ranges [{offset, bytes}], or need {offset, length}, the range it reads next
+//   archives.inside(ranges, total) PS4 only; {kind, need, inside: {name, offset, size, crc32} | null, reason}:
+//                                  where a RAR stores its package (JoRAR), from ranges read off the server
 //   archives.cancel(id)            requests cancellation; source volumes remain intact
 //   archives.poll()                state/error/written/total/entries/artifacts; consumes terminal results;
 //                                  total is what the files unpack to once known (RAR, 7z, ZIP), else null

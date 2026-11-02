@@ -16,6 +16,10 @@ struct freebsd_sigaction {
 };
 int sigaction(int signal, const struct freebsd_sigaction* action, struct freebsd_sigaction* old);
 int sceKernelQueryMemoryProtection(void* address, void** start, void** end, int* protection);
+/* The C library's last mappings (memory_compat.c). */
+struct ps4_mapping { uint64_t address, length, result; char op; };
+extern struct ps4_mapping ps4_mappings[48];
+extern uint64_t ps4_mapping_count;
 /* The program's code and read-only data, from the toolchain's link.x. */
 extern char __text_start[], __eh_frame_start[];
 
@@ -104,6 +108,51 @@ static void on_fault(int signal, void* info, void* context) {
     n = put(line, n, " ");
     n = hex(line, n, value);
     ++found;
+  }
+  line[n++] = '\n';
+  (void)write(log_fd, line, n);
+  /* The registers a copy works with (rdi rsi rdx rcx r8 r9; the fault's error code), and what the console says is
+     mapped at the address and at the page before it. */
+  const uint64_t address = (uint64_t)(uintptr_t) * (void* const*)((const char*)info + 24);
+  n = put(line, 0, "[PS4-REACT] crash registers");
+  static const int shown[] = {1, 2, 3, 4, 5, 6, 19};
+  for (size_t i = 0; i < sizeof shown / sizeof shown[0]; ++i) {
+    n = put(line, n, " ");
+    n = hex(line, n, registers[shown[i]]);
+  }
+  for (int i = 0; i < 2; ++i) {
+    const uint64_t probe = address - (uint64_t)i * 0x4000;
+    n = put(line, n, i ? " | before " : " | at ");
+    if (sceKernelQueryMemoryProtection((void*)(uintptr_t)probe, &start, &end, &protection) != 0) {
+      n = put(line, n, "unmapped");
+      continue;
+    }
+    n = hex(line, n, (uint64_t)(uintptr_t)start);
+    n = put(line, n, "-");
+    n = hex(line, n, (uint64_t)(uintptr_t)end);
+    n = put(line, n, " prot ");
+    n = decimal(line, n, protection);
+  }
+  line[n++] = '\n';
+  (void)write(log_fd, line, n);
+  /* The last mappings, oldest first: "m address length>result" for mmap, "u" for munmap. */
+  const uint64_t count = __atomic_load_n(&ps4_mapping_count, __ATOMIC_RELAXED);
+  n = put(line, 0, "[PS4-REACT] crash maps");
+  for (uint64_t k = count > 48 ? count - 48 : 0; k < count; ++k) {
+    const struct ps4_mapping* m = &ps4_mappings[k % 48];
+    if (n > 420) {
+      line[n++] = '\n';
+      (void)write(log_fd, line, n);
+      n = put(line, 0, "[PS4-REACT] crash maps");
+    }
+    n = put(line, n, " ");
+    line[n++] = m->op;
+    n = put(line, n, " ");
+    n = hex(line, n, m->address);
+    n = put(line, n, " ");
+    n = hex(line, n, m->length);
+    n = put(line, n, ">");
+    n = hex(line, n, m->result);
   }
   line[n++] = '\n';
   (void)write(log_fd, line, n);

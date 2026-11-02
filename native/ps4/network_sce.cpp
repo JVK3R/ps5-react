@@ -3,9 +3,12 @@
 // Additional attribution term: see LICENSE-ATTRIBUTION.
 // The PS4's network.hpp on Sony's HTTP client (sce_http.hpp) in place of curl: the same tasks, states, snapshots and
 // error messages as the PS5's shared/network.cpp, with simpler means. Worker threads take the queue a task each; a file
-// download keeps one connection, writes <destination>.part and resumes it from where it stopped (<destination>.resume
-// holds what the server must still match), then is checked against its SHA-256 and moved into place.
+// download writes <destination>.part and resumes it from where it stopped (<destination>.resume holds what the server
+// must still match), then is checked against its SHA-256 and moved into place. One connection on the PS4 moves a few
+// hundred KB a second at best, so a large file from a server that answers ranges comes in 8 MiB pieces over several
+// connections at once, as the PS5's curl does (run_parallel); any other comes over one.
 #include "network.hpp"
+#include "crc32.hpp"
 #include "image_loader.hpp"
 #include "ps4_log.hpp"
 #include "sce_http.hpp"
@@ -33,6 +36,15 @@ namespace {
 using Clock = std::chrono::steady_clock;
 // Two downloads at most, so requests (the catalog, the store's pages) always have a worker of their own.
 constexpr unsigned kWorkers = 4, kMaxDownloads = 2, kMaxJobs = 8, kAttempts = 8;
+// A download in pieces: the most connections it takes (the app asks for up to 64, as on the PS5; two downloads at
+// eight each leave Sony's pools room for the pictures), how big a piece, and the smallest file worth it (the tests make
+// them small, to download their few-MB file in pieces).
+#ifndef PS4_REACT_PIECE
+#define PS4_REACT_PIECE (8ull << 20)
+#define PS4_REACT_PARALLEL_FROM (16ull << 20)
+#endif
+constexpr unsigned kConnections = 8;
+constexpr std::uint64_t kPiece = PS4_REACT_PIECE, kParallelFrom = PS4_REACT_PARALLEL_FROM;
 
 struct Job {
   Job(Request value, std::uint32_t id) : request(std::move(value)) {
@@ -45,8 +57,9 @@ struct Job {
   Request request;
   std::mutex mutex; // the snapshot and client
   Snapshot snapshot;
-  // The client running it, so cancel() can end the request it waits on.
+  // The client running it, and those of its extra connections, so cancel() can end the requests they wait on.
   sce_http::Client* client = nullptr;
+  std::vector<sce_http::Client*> helpers;
   std::atomic<bool> cancelled{false}, finalized{false};
 };
 
@@ -130,7 +143,7 @@ unsigned retry_after(const sce_http::Exchange& x) {
 // From half a second, doubling up to 30 s, with jitter; never sooner than the server's Retry-After. False when the
 // task was cancelled during the wait.
 bool wait_retry(Job& job, unsigned attempt, unsigned after_seconds) {
-  static std::minstd_rand random(static_cast<unsigned>(Clock::now().time_since_epoch().count()));
+  static thread_local std::minstd_rand random(static_cast<unsigned>(Clock::now().time_since_epoch().count()));
   const unsigned base = std::min(30000u, 500u << std::min(attempt - 1, 6u));
   const unsigned delay = std::max(after_seconds * 1000u, base / 2 + static_cast<unsigned>(random() % (base / 2 + 1)));
   for (unsigned waited = 0; waited < delay; waited += 50) {
@@ -208,32 +221,38 @@ void run_request(Job& job, sce_http::Client& client) {
 
 // <destination>.resume: what the bytes in <destination>.part were checked against. Its identity leaves the URL out
 // (a re-resolved signed link still names the same file), as the PS5's checkpoint does.
+// A download in pieces adds a fifth line: a '1' for each piece in hand, a '0' for each still to come.
 struct Resume {
   std::string identity, validator;
   std::uint64_t total = 0;
+  std::string pieces;
 };
 
-std::string identity_of(const Request& r) { return std::to_string(r.expected_bytes) + ":" + r.sha256; }
+std::string identity_of(const Request& r) {
+  return std::to_string(r.expected_bytes) + ":" + r.sha256 + (r.window ? "@" + std::to_string(r.remote_offset) : std::string());
+}
 
 bool read_resume(const std::string& path, Resume& out) {
   std::FILE* file = std::fopen(path.c_str(), "rb");
   if (!file) return false;
-  char text[2048];
+  char text[16384];
   const std::size_t size = std::fread(text, 1, sizeof text - 1, file);
   std::fclose(file);
   text[size] = '\0';
-  char* lines[4] = {};
+  char* lines[5] = {};
   char* cursor = text;
   for (char*& line : lines) {
-    line = cursor;
     char* end = std::strchr(cursor, '\n');
-    if (!end) return false;
+    if (!end) break;
     *end = '\0';
+    line = cursor;
     cursor = end + 1;
   }
-  if (std::strcmp(lines[0], "ps4-resume 1") != 0) return false;
+  const bool pieces = lines[0] && std::strcmp(lines[0], "ps4-resume 2") == 0;
+  if (!lines[3] || (!pieces && std::strcmp(lines[0], "ps4-resume 1") != 0) || (pieces && !lines[4])) return false;
   out.identity = lines[1];
   out.validator = lines[2];
+  out.pieces = pieces ? lines[4] : "";
   return std::from_chars(lines[3], lines[3] + std::strlen(lines[3]), out.total).ec == std::errc{};
 }
 
@@ -241,8 +260,11 @@ bool write_resume(const std::string& path, const Resume& resume) {
   const std::string temporary = path + ".tmp";
   std::FILE* file = std::fopen(temporary.c_str(), "wb");
   if (!file) return false;
-  const bool ok = std::fprintf(file, "ps4-resume 1\n%s\n%s\n%llu\n", resume.identity.c_str(), resume.validator.c_str(),
-                               static_cast<unsigned long long>(resume.total)) > 0;
+  const bool ok = resume.pieces.empty()
+                     ? std::fprintf(file, "ps4-resume 1\n%s\n%s\n%llu\n", resume.identity.c_str(), resume.validator.c_str(),
+                                    static_cast<unsigned long long>(resume.total)) > 0
+                     : std::fprintf(file, "ps4-resume 2\n%s\n%s\n%llu\n%s\n", resume.identity.c_str(), resume.validator.c_str(),
+                                    static_cast<unsigned long long>(resume.total), resume.pieces.c_str()) > 0;
   return std::fclose(file) == 0 && ok && std::rename(temporary.c_str(), path.c_str()) == 0;
 }
 
@@ -264,6 +286,368 @@ std::string file_digest(const std::string& path, const Job& job) {
   while ((count = read(fd, chunk.data(), chunk.size())) > 0 && !job.cancelled) hash.update(chunk.data(), static_cast<std::size_t>(count));
   close(fd);
   return count == 0 ? hash.finish() : std::string();
+}
+
+// The CRC-32 of a file's bytes [from, from + size), read back (pieces an earlier session downloaded). False when the
+// file could not be read.
+bool crc_of(int fd, std::uint64_t from, std::uint64_t size, std::uint32_t& out, const Job& job) {
+  std::vector<char> chunk(1024 * 1024);
+  std::uint32_t crc = 0;
+  while (size && !job.cancelled) {
+    const ssize_t got = pread(fd, chunk.data(), static_cast<std::size_t>(std::min<std::uint64_t>(size, chunk.size())), static_cast<off_t>(from));
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) return false;
+    crc = crc::update(crc, chunk.data(), static_cast<std::size_t>(got));
+    from += static_cast<std::uint64_t>(got);
+    size -= static_cast<std::uint64_t>(got);
+  }
+  out = crc;
+  return !size;
+}
+
+// The file in place: synced, checked against its SHA-256 and its CRC-32 when given (`crc`: the CRC its bytes had as
+// they came, or none when it must be read back), moved to its name.
+void complete_file(Job& job, int& fd, const std::string& partial, const std::string& checkpoint, std::uint64_t total,
+                   const std::uint32_t* crc = nullptr) {
+  const Request& r = job.request;
+  if (r.has_crc32) {
+    std::uint32_t got = 0;
+    if (crc) got = *crc;
+    else {
+      set_state(job, "verifying");
+      if (!crc_of(fd, 0, total, got, job)) return job.cancelled ? finish(job, "cancelled") : fail(job, system_error("read the file to check it"));
+    }
+    if (got != r.crc32) {
+      ps4_log::write("[PS4-REACT] download: CRC-32 %08x, %08x expected", got, r.crc32);
+      close(fd);
+      fd = -1;
+      unlink(partial.c_str());
+      unlink(checkpoint.c_str());
+      return fail(job, "the file is damaged: its CRC-32 does not match (download it again)");
+    }
+  }
+  if (fsync(fd) != 0) return fail(job, system_error("sync partial file"));
+  close(fd);
+  fd = -1;
+  if (!r.sha256.empty()) {
+    set_state(job, "verifying");
+    const std::string digest = file_digest(partial, job);
+    if (job.cancelled) return finish(job, "cancelled");
+    if (digest.empty()) return fail(job, "SHA-256 verification failed");
+    if (digest != r.sha256) {
+      unlink(partial.c_str());
+      unlink(checkpoint.c_str());
+      return fail(job, "SHA-256 mismatch");
+    }
+  }
+  if (std::rename(partial.c_str(), r.destination.c_str()) != 0) return fail(job, system_error("move completed file into place"));
+  unlink(checkpoint.c_str());
+  std::lock_guard lock(job.mutex);
+  job.snapshot.received = job.snapshot.written = job.snapshot.total = total;
+  job.snapshot.total_known = true;
+  job.snapshot.bytes_per_second = 0;
+  job.snapshot.connections = 0;
+  job.snapshot.state = "completed";
+  job.finalized = true;
+}
+
+// A download in pieces, shared by its connections. resume.pieces holds each piece's state: '1' in hand, '0' still to
+// come, 'w' being fetched (saved as '0': a piece cut off comes again whole).
+// A window of the server's file (Request::window) is fetched at `skip` on; `whole` is the server's own size.
+// crcs holds each piece's CRC-32 as it came (crc_known '1'), when the request asks for one.
+struct Pieces {
+  Pieces(Job& job, int fd, std::vector<std::string> urls, std::string checkpoint, std::uint64_t total, std::uint64_t skip,
+         std::uint64_t whole, Resume& resume)
+      : job(job), fd(fd), urls(std::move(urls)), checkpoint(std::move(checkpoint)), total(total), skip(skip), whole(whole),
+        resume(resume), crcs(resume.pieces.size()), crc_known(resume.pieces.size(), '0') {}
+  Job& job;
+  const int fd;
+  // The file's servers: the one that answered the first range, then the request's other sources (its mirrors).
+  const std::vector<std::string> urls;
+  const std::string checkpoint;
+  const std::uint64_t total, skip, whole;
+  std::mutex mutex; // everything below, and resume
+  Resume& resume;
+  std::string error; // the first failure, which ends the download
+  unsigned live = 0; // connections fetching a piece
+  std::uint64_t received = 0;
+  Clock::time_point window_start = Clock::now(), shown{};
+  std::uint64_t window_bytes = 0;
+  double speed = 0;
+  std::vector<std::uint32_t> crcs;
+  std::string crc_known;
+};
+
+bool save_pieces(Pieces& p) {
+  Resume saved = p.resume;
+  std::replace(saved.pieces.begin(), saved.pieces.end(), 'w', '0');
+  return write_resume(p.checkpoint, saved);
+}
+
+// Counts `bytes` in (minus, for a piece that starts over) and shows the progress four times a second.
+void show(Pieces& p, std::int64_t bytes) {
+  std::lock_guard lock(p.mutex);
+  const auto now = Clock::now();
+  p.received += bytes;
+  if (bytes > 0) p.window_bytes += static_cast<std::uint64_t>(bytes);
+  const double seconds = std::chrono::duration<double>(now - p.window_start).count();
+  if (seconds >= 1) {
+    p.speed = p.window_bytes / seconds;
+    p.window_bytes = 0;
+    p.window_start = now;
+  }
+  if (bytes > 0 && now - p.shown < std::chrono::milliseconds(250)) return;
+  p.shown = now;
+  std::lock_guard job_lock(p.job.mutex);
+  p.job.snapshot.received = p.job.snapshot.written = p.received;
+  p.job.snapshot.total = p.total;
+  p.job.snapshot.total_known = true;
+  p.job.snapshot.bytes_per_second = p.speed;
+  p.job.snapshot.connections = std::max(1u, p.live);
+}
+
+// One connection's work: the next piece still to come, until none is left or the download fails. With mirrors, each
+// connection has a home server (`home`, counted over p.urls) for its pieces, and a piece that fails there is asked
+// of the next server: one of a file's servers can fail between pieces while the others answer (0.1.2: Archive.org's
+// own pick for a whole item answered HTTP 500 half the time, its other servers slowly but always).
+void fetch_pieces(Pieces& p, sce_http::Client& client, unsigned home) {
+  const Request& r = p.job.request;
+  const std::size_t servers = p.urls.size();
+  const unsigned attempts = kAttempts + 4 * static_cast<unsigned>(servers - 1);
+  for (;;) {
+    std::size_t index;
+    {
+      std::lock_guard lock(p.mutex);
+      if (!p.error.empty() || p.job.cancelled) return;
+      if ((index = p.resume.pieces.find('0')) == std::string::npos) return;
+      p.resume.pieces[index] = 'w';
+      ++p.live;
+    }
+    const std::uint64_t first = index * kPiece, last = std::min(p.total, first + kPiece) - 1;
+    std::uint64_t at = first;
+    std::uint32_t crc = 0; // of [first, at)
+    std::string failure;
+    std::size_t server = home % servers;
+    for (unsigned attempt = 1;; ++attempt) {
+      sce_http::Exchange x;
+      x.url = p.urls[server];
+      x.headers = r.headers;
+      x.follow_redirects = r.follow_redirects && r.headers.empty();
+      x.headers.push_back("Range: bytes=" + std::to_string(p.skip + at) + "-" + std::to_string(p.skip + last));
+      std::string refused;
+      bool unwritten = false;
+      const auto head = [&] {
+        std::uint64_t from = 0, whole = 0;
+        if (x.status == 206 && content_range(x.header("content-range"), from, whole) && from == p.skip + at && whole == p.whole) return true;
+        if (x.status == 401 || x.status == 403)
+          refused = "provider denied the file; link expired or browser verification required (HTTP " + std::to_string(x.status) + ")";
+        else if (x.status >= 200 && x.status <= 299)
+          refused = "the server stopped sending the file in pieces";
+        return false;
+      };
+      const bool ok = client.perform(x, [&](const char* data, std::size_t size) {
+        // Never past the piece: a server that sends more is stopped there.
+        const bool beyond = size > last + 1 - at;
+        if (beyond) size = static_cast<std::size_t>(last + 1 - at);
+        for (std::size_t done = 0; done < size;) {
+          const ssize_t wrote = pwrite(p.fd, data + done, size - done, static_cast<off_t>(at + done));
+          if (wrote < 0 && errno == EINTR) continue;
+          if (wrote <= 0) {
+            refused = system_error("write partial file");
+            unwritten = true;
+            return false;
+          }
+          done += static_cast<std::size_t>(wrote);
+        }
+        if (r.has_crc32) crc = crc::update(crc, data, size);
+        at += size;
+        show(p, static_cast<std::int64_t>(size));
+        pace(size, p.job);
+        return !p.job.cancelled && !beyond;
+      }, &p.job.cancelled, head);
+      if (p.job.cancelled || at > last) break;
+      // A server that refuses the piece (no range, denied) is a failure when it is the only one; with mirrors the
+      // next is asked. A write that failed is the drive's, whichever server sent the bytes.
+      if (!refused.empty() && x.status && (unwritten || servers < 2 || attempt >= attempts)) {
+        failure = refused;
+        break;
+      }
+      const bool retry = !refused.empty() || (ok ? (congested(x.status) || (x.status >= 200 && x.status <= 299)) : x.transient);
+      if (!retry || attempt >= attempts) {
+        failure = ok ? "server answered HTTP " + std::to_string(x.status) : x.error;
+        break;
+      }
+      log_failure(p.job, x, attempt);
+      {
+        std::lock_guard lock(p.job.mutex);
+        ++p.job.snapshot.retries;
+      }
+      // The next server takes the next attempt, after a wait that grows with each round of them.
+      server = (server + 1) % servers;
+      const unsigned round = static_cast<unsigned>((attempt + servers - 1) / servers);
+      if (!wait_retry(p.job, round, retry_after(x))) break;
+    }
+    if (at <= last) show(p, -static_cast<std::int64_t>(at - first));
+    std::lock_guard lock(p.mutex);
+    --p.live;
+    if (at <= last) {
+      p.resume.pieces[index] = '0';
+      if (p.error.empty()) p.error = failure;
+      return;
+    }
+    p.resume.pieces[index] = '1';
+    p.crcs[index] = crc;
+    p.crc_known[index] = '1';
+    if (!save_pieces(p) && p.error.empty()) p.error = system_error("save checkpoint");
+  }
+}
+
+struct Helper {
+  Pieces* pieces;
+  unsigned home;
+  pthread_t thread;
+};
+
+void* fetch_helper(void* value) {
+  const Helper& helper = *static_cast<Helper*>(value);
+  Pieces& p = *helper.pieces;
+  sce_http::Client client;
+  {
+    std::lock_guard lock(p.job.mutex);
+    p.job.helpers.push_back(&client);
+  }
+  fetch_pieces(p, client, helper.home);
+  std::lock_guard lock(p.job.mutex);
+  p.job.helpers.erase(std::find(p.job.helpers.begin(), p.job.helpers.end(), &client));
+  return nullptr;
+}
+
+enum class Outcome { single, done, failed };
+
+// The file in pieces over several connections, when the server answers a range and the file is large: a one-byte
+// request first says both (and the address after any redirect). `single` leaves the file to one connection, untouched;
+// `failed` has ended the task. A download saved over one connection keeps its whole pieces.
+Outcome run_parallel(Job& job, sce_http::Client& client, int fd, Resume& resume, std::uint64_t part_size,
+                     const std::string& checkpoint, std::uint64_t& total, std::uint32_t& crc_out) {
+  const Request& r = job.request;
+  const unsigned connections = std::min(r.connections, kConnections);
+  if (connections < 2) return Outcome::single;
+  // The request's address, then its mirrors: the first that answers a range serves the probe.
+  std::vector<std::string> sources{r.url};
+  for (const std::string& mirror : r.mirrors)
+    if (std::find(sources.begin(), sources.end(), mirror) == sources.end()) sources.push_back(mirror);
+  const std::uint64_t skip = r.window ? r.remote_offset : 0;
+  sce_http::Exchange x;
+  bool ok = false;
+  std::size_t answered = 0;
+  for (; answered < sources.size(); ++answered) {
+    x = sce_http::Exchange{};
+    x.url = sources[answered];
+    x.headers = r.headers;
+    x.follow_redirects = r.follow_redirects && r.headers.empty();
+    x.headers.push_back("Range: bytes=" + std::to_string(skip) + "-" + std::to_string(skip));
+    // A server that sends more than the byte asked for is stopped soon after.
+    std::size_t probed = 0;
+    ok = client.perform(x, [&](const char*, std::size_t size) { return (probed += size) <= 64 * 1024; }, &job.cancelled);
+    if (job.cancelled) {
+      finish(job, "cancelled");
+      return Outcome::failed;
+    }
+    if ((ok && x.status == 206) || answered + 1 == sources.size()) break;
+    ps4_log::write("[PS4-REACT] download: %s answered no range (%s); asking the next server", host_of(sources[answered]).c_str(),
+                   ok ? ("HTTP " + std::to_string(x.status)).c_str() : x.error.c_str());
+  }
+  std::uint64_t first = 0, server = 0;
+  const std::string &type = x.header("content-type"), &encoding = x.header("content-encoding");
+  const bool ranged = ok && x.status == 206 && content_range(x.header("content-range"), first, server) && first == skip;
+  // A window must lie inside the server's file; one that does not is the wrong file, whichever connection asks.
+  if (r.window && ranged && server < skip + r.expected_bytes) {
+    fail(job, "the server's file is shorter than the archive says it is");
+    return Outcome::failed;
+  }
+  const std::uint64_t whole = r.window ? r.expected_bytes : server;
+  if (!ranged || whole < kParallelFrom || (!r.window && r.expected_bytes && whole != r.expected_bytes) ||
+      (!encoding.empty() && encoding != "identity") ||
+      (r.reject_html && (type.rfind("text/html", 0) == 0 || type.rfind("application/xhtml+xml", 0) == 0)))
+    return Outcome::single;
+  const std::string& etag = x.header("etag");
+  const std::string validator = !etag.empty() && etag.rfind("W/", 0) != 0 ? etag : x.header("last-modified");
+  const std::size_t count = static_cast<std::size_t>((whole + kPiece - 1) / kPiece);
+  std::string held(count, '0');
+  if (resume.total == whole && resume.validator == validator && resume.pieces.size() == count) {
+    held = resume.pieces;
+    std::replace(held.begin(), held.end(), 'w', '0');
+  } else if (resume.total == whole && resume.validator == validator && resume.pieces.empty()) {
+    for (std::size_t i = 0; i < count; ++i)
+      if (std::min(whole, (i + 1) * kPiece) <= part_size) held[i] = '1';
+  } else if (ftruncate(fd, 0) != 0) {
+    fail(job, system_error("truncate partial file"));
+    return Outcome::failed;
+  }
+  resume = Resume{identity_of(r), validator, whole, held};
+  if (!write_resume(checkpoint, resume)) {
+    fail(job, system_error("save checkpoint"));
+    return Outcome::failed;
+  }
+  // The server that answered (after its redirect), then the others.
+  std::vector<std::string> urls{x.url};
+  for (std::size_t i = 0; i < sources.size(); ++i)
+    if (i != answered) urls.push_back(sources[i]);
+  Pieces p(job, fd, std::move(urls), checkpoint, whole, skip, server, resume);
+  for (std::size_t i = 0; i < count; ++i)
+    if (held[i] == '1') p.received += std::min(whole, (i + 1) * kPiece) - i * kPiece;
+  set_state(job, "downloading");
+  show(p, 0);
+  const std::size_t remaining = static_cast<std::size_t>(std::count(held.begin(), held.end(), '0'));
+  ps4_log::write("[PS4-REACT] download: %llu MiB in %zu pieces (%zu to come) from %s%s%s", static_cast<unsigned long long>(whole >> 20),
+                 count, remaining, host_of(x.url).c_str(), p.urls.size() > 1 ? (" and " + std::to_string(p.urls.size() - 1) + " more").c_str() : "",
+                 r.window ? ", a window of its file" : "");
+  // This thread is a connection too, at home on the first server; the helpers take the others in turn.
+  std::vector<Helper> helpers(std::min<std::size_t>(connections - 1, remaining ? remaining - 1 : 0), Helper{&p, 0, {}});
+  for (std::size_t i = 0; i < helpers.size(); ++i) helpers[i].home = static_cast<unsigned>(i + 1);
+  std::size_t started = 0;
+  for (Helper& helper : helpers) {
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    // TLS handshakes run on the connection's own stack.
+    pthread_attr_setstacksize(&attributes, 512 * 1024);
+    const bool made = pthread_create(&helper.thread, &attributes, fetch_helper, &helper) == 0;
+    pthread_attr_destroy(&attributes);
+    if (!made) break;
+    ++started;
+  }
+  fetch_pieces(p, client, 0);
+  for (std::size_t i = 0; i < started; ++i) pthread_join(helpers[i].thread, nullptr);
+  show(p, 0);
+  if (job.cancelled) {
+    finish(job, "cancelled");
+    return Outcome::failed;
+  }
+  if (!p.error.empty()) {
+    fail(job, p.error);
+    return Outcome::failed;
+  }
+  if (resume.pieces.find_first_not_of('1') != std::string::npos) {
+    fail(job, "the download stopped before its end");
+    return Outcome::failed;
+  }
+  total = whole;
+  // The whole file's CRC-32 from its pieces'; a piece an earlier session downloaded is read back for its own.
+  if (r.has_crc32) {
+    std::uint32_t crc = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+      const std::uint64_t from = i * kPiece, size = std::min(whole, from + kPiece) - from;
+      std::uint32_t piece = p.crcs[i];
+      if (p.crc_known[i] != '1' && !crc_of(fd, from, size, piece, job)) {
+        if (job.cancelled) finish(job, "cancelled");
+        else fail(job, system_error("read the file to check it"));
+        return Outcome::failed;
+      }
+      crc = crc::combine(crc, piece, size);
+    }
+    crc_out = crc;
+  }
+  return Outcome::done;
 }
 
 void run_download(Job& job, sce_http::Client& client) {
@@ -289,15 +673,28 @@ void run_download(Job& job, sce_http::Client& client) {
   Resume resume;
   std::uint64_t offset = 0;
   struct stat part{};
-  if (r.resume && lstat(partial.c_str(), &part) == 0 && S_ISREG(part.st_mode) && read_resume(checkpoint, resume) &&
-      resume.identity == identity_of(r) && static_cast<std::uint64_t>(part.st_size) <= resume.total)
-    offset = static_cast<std::uint64_t>(part.st_size);
-  else
-    resume = Resume{identity_of(r), {}, 0};
-  const int fd = open(partial.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW, 0644);
+  const bool saved = r.resume && lstat(partial.c_str(), &part) == 0 && S_ISREG(part.st_mode) && read_resume(checkpoint, resume) &&
+                     resume.identity == identity_of(r) && static_cast<std::uint64_t>(part.st_size) <= resume.total;
+  if (!saved) resume = Resume{identity_of(r), {}, 0, {}};
+  // Read too: a CRC-32 check reads back what an earlier session wrote.
+  const int fd = open(partial.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0644);
   if (fd < 0) return fail(job, system_error("open partial file (parent must exist)"));
   struct Closer { int fd; ~Closer() { if (fd >= 0) close(fd); } } closer{fd};
+  std::uint64_t parallel_total = 0;
+  std::uint32_t parallel_crc = 0;
+  switch (run_parallel(job, client, fd, resume, saved ? static_cast<std::uint64_t>(part.st_size) : 0, checkpoint, parallel_total, parallel_crc)) {
+    case Outcome::failed: return;
+    case Outcome::done: return complete_file(job, closer.fd, partial, checkpoint, parallel_total, r.has_crc32 ? &parallel_crc : nullptr);
+    case Outcome::single: break;
+  }
+  // One connection: a download saved over one goes on from where its bytes end; one saved in pieces starts over.
+  if (saved && resume.pieces.empty()) offset = static_cast<std::uint64_t>(part.st_size);
+  else resume = Resume{identity_of(r), {}, 0, {}};
   if (!offset && ftruncate(fd, 0) != 0) return fail(job, system_error("truncate partial file"));
+  // The CRC-32 of what is written so far (the bytes an earlier session saved, read back once).
+  std::uint32_t crc = 0;
+  if (r.has_crc32 && offset && !crc_of(fd, 0, offset, crc, job)) return fail(job, system_error("read the partial file"));
+  const std::uint64_t skip = r.window ? r.remote_offset : 0;
 
   std::vector<std::string> sources{r.url};
   sources.insert(sources.end(), r.mirrors.begin(), r.mirrors.end());
@@ -329,7 +726,11 @@ void run_download(Job& job, sce_http::Client& client) {
     x.url = sources[source];
     x.headers = r.headers;
     x.follow_redirects = r.follow_redirects && r.headers.empty();
-    if (offset) {
+    if (r.window) {
+      // A window asks for its own bytes only, from where they stopped.
+      x.headers.push_back("Range: bytes=" + std::to_string(skip + offset) + "-" + std::to_string(skip + r.expected_bytes - 1));
+      if (offset && !resume.validator.empty()) x.headers.push_back("If-Range: " + resume.validator);
+    } else if (offset) {
       x.headers.push_back("Range: bytes=" + std::to_string(offset) + "-");
       if (!resume.validator.empty()) x.headers.push_back("If-Range: " + resume.validator);
     }
@@ -353,7 +754,19 @@ void run_download(Job& job, sce_http::Client& client) {
         return false;
       }
       std::uint64_t first = 0, whole = 0;
-      if (x.status == 206 && content_range(x.header("content-range"), first, whole) && first == offset) {
+      if (r.window) {
+        // Only the bytes asked for will do: a server that sends the whole file can't give a window of it.
+        if (x.status != 206 || !content_range(x.header("content-range"), first, whole) || first != skip + offset) {
+          refused = "the server does not send part of a file, which this download needs (HTTP " + std::to_string(x.status) + ")";
+          return false;
+        }
+        if (whole < skip + r.expected_bytes) {
+          refused = "the server's file is shorter than the archive says it is";
+          return false;
+        }
+        total = r.expected_bytes;
+        total_known = true;
+      } else if (x.status == 206 && content_range(x.header("content-range"), first, whole) && first == offset) {
         total = whole;
         total_known = true;
       } else if (x.status == 200 || x.status == 206) {
@@ -363,6 +776,7 @@ void run_download(Job& job, sce_http::Client& client) {
           return false;
         }
         offset = 0;
+        crc = 0;
         total = x.length_known ? x.content_length : 0;
         total_known = x.length_known;
       } else {
@@ -395,6 +809,7 @@ void run_download(Job& job, sce_http::Client& client) {
         }
         done += static_cast<std::size_t>(wrote);
       }
+      if (r.has_crc32) crc = crc::update(crc, data, size);
       offset += size;
       window_bytes += size;
       publish(false);
@@ -419,33 +834,7 @@ void run_download(Job& job, sce_http::Client& client) {
     source = (source + 1) % sources.size();
     if (!wait_retry(job, attempt, retry_after(x))) return finish(job, "cancelled");
   }
-  if (fsync(fd) != 0) return fail(job, system_error("sync partial file"));
-  close(fd);
-  closer.fd = -1;
-  if (!total_known) {
-    total = offset;
-    total_known = true;
-  }
-  if (!r.sha256.empty()) {
-    set_state(job, "verifying");
-    const std::string digest = file_digest(partial, job);
-    if (job.cancelled) return finish(job, "cancelled");
-    if (digest.empty()) return fail(job, "SHA-256 verification failed");
-    if (digest != r.sha256) {
-      unlink(partial.c_str());
-      unlink(checkpoint.c_str());
-      return fail(job, "SHA-256 mismatch");
-    }
-  }
-  if (std::rename(partial.c_str(), r.destination.c_str()) != 0) return fail(job, system_error("move completed file into place"));
-  unlink(checkpoint.c_str());
-  std::lock_guard lock(job.mutex);
-  job.snapshot.received = job.snapshot.written = job.snapshot.total = total;
-  job.snapshot.total_known = true;
-  job.snapshot.bytes_per_second = 0;
-  job.snapshot.connections = 0;
-  job.snapshot.state = "completed";
-  job.finalized = true;
+  complete_file(job, closer.fd, partial, checkpoint, total_known ? total : offset, r.has_crc32 ? &crc : nullptr);
 }
 
 // The next task a worker may take: any request, or a download while fewer than kMaxDownloads run.
@@ -521,6 +910,7 @@ void stop() {
       job->cancelled = true;
       std::lock_guard job_lock(job->mutex);
       if (job->client) sce_http::abort(job->client->current.load());
+      for (sce_http::Client* helper : job->helpers) sce_http::abort(helper->current.load());
     }
   }
   wake.notify_all();
@@ -569,6 +959,7 @@ void cancel(std::uint32_t id) {
     }
     std::lock_guard job_lock(job.mutex);
     if (job.client) sce_http::abort(job.client->current.load());
+    for (sce_http::Client* helper : job.helpers) sce_http::abort(helper->current.load());
     return;
   }
 }

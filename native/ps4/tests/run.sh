@@ -15,7 +15,9 @@ FLAGS=(-std=c++20 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -I "
 # The build writes app_config.hpp from app.json; the test's own says only the user agent.
 printf '#define PS5_REACT_USER_AGENT "JobeesLair/test (PS5)"\n' > "$OUT/app_config.hpp"
 clang++ "${FLAGS[@]}" -I "$OUT" "$HERE/test_sce_http.cpp" "$ROOT/native/ps4/sce_http.cpp" -lpthread -o "$OUT/test_sce_http" || exit 1
-clang++ "${FLAGS[@]}" "$HERE/test_network.cpp" "$ROOT/native/ps4/network_sce.cpp" "$HERE/sce_http_fake.cpp" \
+# Pieces of 256 KiB from 1 MiB up, so the few-MB test file comes in pieces over several connections.
+clang++ "${FLAGS[@]}" -DPS4_REACT_PIECE=262144ull -DPS4_REACT_PARALLEL_FROM=1048576ull "$HERE/test_network.cpp" \
+  "$ROOT/native/ps4/network_sce.cpp" "$HERE/sce_http_fake.cpp" \
   -lcurl -lpthread -o "$OUT/test_network" || exit 1
 clang++ "${FLAGS[@]}" -DPS5_REACT_SCE_HTTP=1 -I "$ROOT/.deps/stbImage" "$HERE/test_images.cpp" "$ROOT/native/shared/image_loader.cpp" \
   "$ROOT/native/ps4/network_sce.cpp" "$HERE/sce_http_fake.cpp" -lcurl -lpthread -o "$OUT/test_images" || exit 1

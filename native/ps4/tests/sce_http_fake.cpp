@@ -132,6 +132,9 @@ bool Client::perform(Exchange& x, const Sink& sink, const std::atomic<bool>* abo
   curl_slist_free_all(headers);
   curl_easy_cleanup(curl);
   if (result == CURLE_OK || x.stopped) return true;
+  // Sony's client may end a body the server closed early as if it were whole; a URL marked sony-short gets that, so a
+  // caller's own length check is what catches it.
+  if (result == CURLE_PARTIAL_FILE && x.url.find("sony-short") != std::string::npos) return true;
   x.error = std::string(curl_easy_strerror(result));
   x.transient = result == CURLE_COULDNT_CONNECT || result == CURLE_OPERATION_TIMEDOUT || result == CURLE_RECV_ERROR ||
                 result == CURLE_PARTIAL_FILE || result == CURLE_GOT_NOTHING;

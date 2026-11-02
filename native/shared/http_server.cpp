@@ -19,10 +19,15 @@
 #include <memory>
 #include <mutex>
 #include <netinet/in.h>
-#include <openssl/rand.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+// MODIFIED (Jobee'sLair PS4 beta): the PS4 build has no OpenSSL; its random bytes come from native/ps4/random_bytes.c.
+#ifdef ORBIS
+extern "C" int ps4_random_bytes(void* buffer, std::size_t size);
+#else
+#include <openssl/rand.h>
+#endif
 
 namespace http_server {
 namespace {
@@ -838,7 +843,11 @@ std::string random_token(std::size_t bytes) {
   static constexpr char kAlphabet[] = "abcdefghijklmnopqrstuvwxyz234567";
   bytes = std::clamp<std::size_t>(bytes, 5, 40);
   std::vector<unsigned char> raw(bytes);
+#ifdef ORBIS
+  if (ps4_random_bytes(raw.data(), raw.size()) != 0) return {};
+#else
   if (RAND_bytes(raw.data(), static_cast<int>(raw.size())) != 1) return {};
+#endif
   std::string out;
   unsigned buffer = 0, bits = 0;
   for (const unsigned char byte : raw) {

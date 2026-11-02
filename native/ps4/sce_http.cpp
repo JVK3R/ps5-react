@@ -63,6 +63,10 @@ constexpr std::size_t kReadSize = 64 * 1024;
 // At most two kept open a thread: ten threads hold twenty sockets at most.
 constexpr std::size_t kConnectionsPerClient = 2;
 constexpr std::uint32_t kAborted = 0x80431080u;
+// As many redirects as curl follows on the PS5, and as much of a redirect's own body as is read off to keep its
+// connection.
+constexpr int kRedirects = 5;
+constexpr std::uint64_t kRedirectBody = 64 * 1024;
 
 std::mutex mutex;
 bool started = false;
@@ -101,6 +105,27 @@ std::string origin_of(const std::string& url) {
   return url.substr(0, end);
 }
 
+// An address as a URI may carry it: Sony's parser takes an address as written, and servers write characters a URI
+// escapes into theirs (archive.org's file names carry [ and ], in its links and in its redirects). Those are escaped
+// after the host; what is escaped already stays as it is.
+std::string escaped(const std::string& url) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  const std::size_t scheme = url.find("://");
+  const std::size_t path = scheme == std::string::npos ? 0 : std::min(url.size(), url.find_first_of("/?#", scheme + 3));
+  std::string out = url.substr(0, path);
+  for (std::size_t i = path; i < url.size(); ++i) {
+    const auto c = static_cast<unsigned char>(url[i]);
+    if (c > 0x20 && c < 0x7F && !std::strchr("\"<>[\\]^`{|}", c)) {
+      out.push_back(static_cast<char>(c));
+    } else {
+      out.push_back('%');
+      out.push_back(kHex[c >> 4]);
+      out.push_back(kHex[c & 15]);
+    }
+  }
+  return out;
+}
+
 std::string lower(std::string text) {
   for (char& c : text) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
   return text;
@@ -114,6 +139,18 @@ std::string trim(std::string_view text) {
 }
 
 // The method numbers sceHttpCreateRequestWithURL takes; others go by name.
+// Where a redirect points from `base`: an address of its own, one on the same scheme ("//host/..."), on the same
+// server ("/..."), or beside the current one.
+std::string resolved(const std::string& base, const std::string& location) {
+  const std::string start = lower(location.substr(0, 8));
+  if (start.starts_with("http://") || start.starts_with("https://")) return location;
+  if (location.starts_with("//")) return base.substr(0, base.find("://") + 1) + location;
+  const std::string origin = origin_of(base);
+  if (location.starts_with("/")) return origin + location;
+  const std::string path = base.substr(origin.size(), base.find_first_of("?#", origin.size()) - origin.size());
+  return origin + (path.empty() ? "/" : path.substr(0, path.rfind('/') + 1)) + location;
+}
+
 int method_number(const std::string& method) {
   static constexpr const char* kMethods[] = {"GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE"};
   for (int i = 0; i < static_cast<int>(std::size(kMethods)); ++i)
@@ -171,6 +208,9 @@ std::string describe(int code) {
     words = c == 0x80436007u || c == 0x8043600Au ? "could not resolve host (no such name)" : "could not resolve host";
   if (!words && (c & 0xFFFF0000u) == 0x80410000u) words = "network error, could not connect";
   if (!words && (c & 0xFFFFF000u) == 0x80435000u) words = "SSL error";
+  // libSceSsl's own codes (0x8095xxxx): the secure connection itself failed (Beta 1 testers saw 0x8095f00c and
+  // 0x8095177f, both from archive.org's servers).
+  if (!words && (c & 0xFFFF0000u) == 0x80950000u) words = "SSL error";
   char hex[16];
   std::snprintf(hex, sizeof hex, "0x%08x", c);
   return std::string(words ? words : "HTTP library error") + " (" + hex + ")";
@@ -299,7 +339,7 @@ bool Client::perform(Exchange& x, const Sink& sink, const std::atomic<bool>* abo
   x.length_known = x.transient = x.stopped = false;
   x.error.clear();
   if (buffer_.empty()) buffer_.resize(kReadSize);
-  const std::uint64_t length = x.body ? x.body->size() : 0;
+  x.url = escaped(x.url);
   const auto fail = [&](int code) {
     x.error = describe(code);
     x.transient = transient(code) && static_cast<std::uint32_t>(code) != kAborted;
@@ -315,11 +355,13 @@ bool Client::perform(Exchange& x, const Sink& sink, const std::atomic<bool>* abo
   long long answered_ms = -1;
   std::uint64_t received = 0;
   // A keep-alive connection the server has since closed fails at once: the request goes again on a new one.
+  int redirects = 0;
   for (int attempt = 0;; ++attempt) {
     bool reused = false;
     const int connection_id = connection(x.url, reused);
     if (connection_id < 0) return fail(connection_id);
     const int method = method_number(x.method);
+    const std::uint64_t length = x.body ? x.body->size() : 0;
     const int request = method >= 0 ? sceHttpCreateRequestWithURL(connection_id, method, x.url.c_str(), length)
                                     : sceHttpCreateRequestWithURL2(connection_id, x.method.c_str(), x.url.c_str(), length);
     if (request < 0) {
@@ -332,7 +374,8 @@ bool Client::perform(Exchange& x, const Sink& sink, const std::atomic<bool>* abo
       sceHttpDeleteRequest(request);
       if (!keep) drop(connection_id);
     };
-    sceHttpSetAutoRedirect(request, x.follow_redirects ? 1 : 0);
+    // Redirects are followed below, where the new address is escaped as the first was.
+    sceHttpSetAutoRedirect(request, 0);
     sceHttpSetRecvTimeOut(request, std::max(1u, x.timeout_seconds) * 1000u * 1000u);
     for (const std::string& line : x.headers) {
       const std::size_t colon = line.find(':');
@@ -375,6 +418,29 @@ bool Client::perform(Exchange& x, const Sink& sink, const std::atomic<bool>* abo
     if (sceHttpGetResponseContentLength(request, &kind, &announced) >= 0 && kind == kContentLengthExists) {
       x.content_length = announced;
       x.length_known = true;
+    }
+    const bool moved = x.status == 301 || x.status == 302 || x.status == 303 || x.status == 307 || x.status == 308;
+    if (const std::string location = x.header("location"); moved && x.follow_redirects && !location.empty()) {
+      if (++redirects > kRedirects) {
+        finish(false);
+        x.error = "too many redirects";
+        return false;
+      }
+      std::uint64_t drained = 0;
+      int count = 0;
+      while (drained < kRedirectBody && (count = sceHttpReadData(request, buffer_.data(), buffer_.size())) > 0) drained += count;
+      finish(count == 0);
+      x.url = escaped(resolved(x.url, location));
+      // A 303, and a 301 or 302 answering a POST, are fetched with GET, as browsers and curl do.
+      if (x.status == 303 || (x.status < 307 && x.method == "POST")) {
+        x.method = "GET";
+        x.body = nullptr;
+      }
+      x.response_headers.clear();
+      x.content_length = 0;
+      x.length_known = false;
+      attempt = -1;
+      continue;
     }
     if (head && !head()) {
       finish(false);

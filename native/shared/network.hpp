@@ -27,6 +27,11 @@ struct Request {
   bool unlimited = false;
   // A request whose body reaches JavaScript byte for byte (one character per byte), not as UTF-8 text.
   bool binary = false;
+  // A window of the server's file: its expected_bytes bytes from remote_offset on (a PS4 package stored in a RAR,
+  // downloaded without the archive), checked against crc32 when has_crc32. The PS4's downloader only.
+  std::uint64_t remote_offset = 0;
+  std::uint32_t crc32 = 0;
+  bool window = false, has_crc32 = false;
 };
 struct Snapshot {
   std::uint32_t id = 0;

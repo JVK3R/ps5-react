@@ -547,6 +547,14 @@ export const Archives = Object.freeze({
    * @param {Array<{offset: number, bytes: string}>} ranges at most 16, 16 MiB together; `bytes` as `bytes()` gives them
    * @returns {{kind: string, refusal: string, size: number | null, need: {offset: number, length: number} | null}} */
   inspectRanges: ranges => host().archives.inspectRanges(ranges),
+  /** PS4 only: where a RAR stores its package, read by the console's unpacker service off byte ranges fetched from
+   * its server as for `inspectRanges`, so the package's bytes alone can download (`Downloads.enqueue` with
+   * `remoteOffset` and `crc32`). Ask with the ranges so far, starting from none, and the file's size (0 unknown).
+   * Elsewhere it answers no package.
+   * @returns {{kind: string, need: {offset: number, length: number} | null,
+   *   inside: {name: string, offset: number, size: number, crc32: number | null} | null, reason: string}} */
+  inside: (ranges, total = 0) => host().archives.inside?.(ranges, total)
+    ?? {kind: '', need: null, inside: null, reason: 'not on this console'},
   /** Whether `extract` takes `stream`. */
   streams: true,
 });

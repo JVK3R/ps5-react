@@ -95,6 +95,8 @@ def main():
     parser.add_argument("--llvm", type=Path, default=Path("/usr/lib/llvm-18/bin"))
     parser.add_argument("--compile-only", action="store_true", help="Stop at the linked ELF, without the PKG")
     parser.add_argument("--network", choices=("sce", "curl"), default="sce", help="HTTP client (default: Sony's libSceHttp)")
+    parser.add_argument("--service", type=Path, help="A background service to carry (its unpacker.bin, with unpacker.build "
+                        "beside it): put in the package's service folder, which native/ps4/service_host.cpp installs and starts")
     args = parser.parse_args()
     app_dir = args.app_dir.resolve() if args.app_dir else ROOT / "apps" / args.app
     tc, llvm = args.toolchain.resolve(), args.llvm.resolve()
@@ -138,10 +140,12 @@ def main():
     ports = None if sce else ps4_ports.ports(tc, llvm)
     network_sources = ("sce_http.cpp", "network_sce.cpp") if sce else ("network_platform.cpp", "netdb.c", "random_compat.c")
     sources = [*(ROOT / "native/ps4" / n for n in ("native_host.cpp", "host_platform.cpp", "pending_modules.cpp", "app_pack.cpp",
-                                                   "clock_compat.c", "crash_log.c", *network_sources)),
-               *(shared / (n + ".cpp") for n in ("host_api", "removals", "copies", "disk_probes", "text_shaper",
+                                                   "package_installer.cpp", "goldhen.cpp", "service_host.cpp", "archive_service.cpp", "clock_compat.c", "file_compat.c", "memory_compat.c", "crash_log.c", "cxa_guard.cpp",
+                                                   "random_bytes.c", "new_compat.cpp", *network_sources)),
+               *(shared / (n + ".cpp") for n in ("host_api", "removals", "copies", "disk_probes", "text_shaper", "package_api",
                                                  "render_workers", "damage_tracker", "js_heap", "sound_api", "frame_stats",
-                                                 *(() if sce else ("network",)), "network_api", "image_loader", "image_api")),
+                                                 *(() if sce else ("network",)), "network_api", "image_loader", "image_api",
+                                                 "http_server", "http_server_api")),
                hui / "src/audio/mixer.cpp", layout / "assets.generated.c", layout / "sounds.generated.c", bundle_c,
                *harfbuzz_sources, sb / "Source/SheenBidi.c"]
     includes = [ROOT / "native/ps4", ROOT / "native/ps4/include", shared, hui / "src", generated, er / "engine/include",
@@ -155,7 +159,9 @@ def main():
     for i, path in enumerate(sources):
         obj = build / "obj" / f"{i}-{path.name}.o"
         cpp = path.suffix in (".cpp", ".cc")
-        flags = ["-std=c++20", "-fno-exceptions", "-fno-rtti", "-isystem", tc / "include/c++/v1"] if cpp else ["-std=c11"]
+        # The image loader catches what libc++ throws on its HTTP threads (std::terminate ended 0.1.0 Beta 1 there).
+        exceptions = "-fexceptions" if path.name in ("image_loader.cpp", "new_compat.cpp") else "-fno-exceptions"
+        flags = ["-std=c++20", exceptions, "-fno-rtti", "-isystem", tc / "include/c++/v1"] if cpp else ["-std=c11"]
         warnings = (["-w", "-DHB_TINY", "-DHB_HAS_RASTER"] if path in harfbuzz_sources else
                     ["-w", "-DSB_CONFIG_UNITY"] if path.name == "SheenBidi.c" else
                     ["-w"] if path.suffix == ".c" else ["-Wall", "-Wextra", "-Werror"])
@@ -164,17 +170,21 @@ def main():
              "-c", path, "-o", obj], log=build / f"compile-{i}.log")
         objects.append(obj)
     elf = build / "eboot.elf"
-    # native/ps4/clock_compat.c translates the clock numbers on their way to libkernel; with curl, random_compat.c
+    # native/ps4/clock_compat.c translates the clock numbers on their way to libkernel, file_compat.c the console's
+    # struct stat (and answers lstat, which the toolchain's libc leaves unimplemented), memory_compat.c shrinks
+    # what musl's realloc would overflow (the console has no mremap); with curl, random_compat.c
     # answers OpenSSL's kern.arandom sysctl.
-    network_link = (["-lSceHttp", "-lSceSsl", "-lSceSysmodule"] if sce else
+    # libSceRandom: random_bytes.c (the local server's session tokens) loads it before calling it.
+    network_link = (["-lSceHttp", "-lSceSsl", "-lSceRandom"] if sce else
                     ["--wrap=sysctl", *(ports / "lib" / name for name in ("libcurl.a", "libssl.a", "libcrypto.a", "libz.a")),
                      "-lSceRandom"])
     run([llvm / "ld.lld", "-m", "elf_x86_64", "-pie", "--script", tc / "link.x", "--eh-frame-hdr", "-L", tc / "lib",
          "--wrap=clock_gettime", "--wrap=pthread_condattr_setclock",
+         "--wrap=stat", "--wrap=fstat", "--wrap=lstat", "--wrap=realloc", "--wrap=mmap", "--wrap=munmap",
          *objects, engine / "liber-software.a", engine / "bridge/liber-bridge-quickjs.a",
          engine / "bridge/engine/libembedded-react.a", engine / "_deps/quickjs-build/libqjs.a",
          *network_link, "-lc", "-lkernel", "-lc++", "-lSceVideoOut", "-lScePad", "-lSceUserService", "-lSceSystemService",
-         "-lSceNet", tc / "lib/crt1.o", "-o", elf], log=build / "link.log")
+         "-lSceNet", "-lSceSysmodule", "-lSceBgft", "-lSceLncUtil", tc / "lib/crt1.o", "-o", elf], log=build / "link.log")
     # native/ps4/clock_compat.c turns libkernel's timeout (FreeBSD's ETIMEDOUT, 60) into the 110 the toolchain's libc++
     # was built to expect. A libc++ that expects 60 would make every timeout fatal through that shim instead.
     timed_wait = build / "timed-wait.dis"
@@ -222,6 +232,17 @@ def main():
         (stage / "fonts").mkdir()
         for font in fonts: shutil.copy2(font, stage / "fonts" / font.name)
     if not sce: shutil.copy2(ps4_ports.ca_bundle(), stage / "cacert.pem")
+    if args.service:
+        built = args.service.with_name("unpacker.build")
+        if not args.service.is_file() or not built.is_file():
+            raise SystemExit(f"--service: {args.service} and unpacker.build beside it are needed")
+        (stage / "service").mkdir()
+        shutil.copy2(args.service, stage / "service/unpacker.bin")
+        shutil.copy2(built, stage / "service/unpacker.build")
+        # The service's own third-party notices, when its build wrote them.
+        notices = args.service.with_name("NOTICES.txt")
+        if notices.is_file(): shutil.copy2(notices, stage / "service/NOTICES.txt")
+        print(f"service: carried, build {built.read_text().strip()}")
     # A folder of many small files goes into app.pack instead (native/ps4/app_pack.hpp): the package gives every
     # file at least 64 KiB.
     resources = resource_files(app_dir, config)

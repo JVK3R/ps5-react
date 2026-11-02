@@ -4,8 +4,8 @@
 // The native modules not ported to the PS4 yet. Each has its PS5 functions: `poll` answers an empty list, the
 // questions (available, isOpen) answer no, capabilities answers none, and the clean-ups (cancel, close, stop) do
 // nothing, so the frame loop runs on; any other call throws "Not on the PS4 yet" and logs its name the first time,
-// which says what to port next. They come over as the PS4 build gains archives, package installs, the keyboard,
-// the phone companion's server and video.
+// which says what to port next. They come over as the PS4 build gains archives, the keyboard and video. Package
+// installs came over first (native/ps4/package_installer.cpp), then the phone companion's server.
 
 #include "host_api.hpp"
 #include "ps4_log.hpp"
@@ -44,15 +44,10 @@ JSValue pending(JSContext* ctx, const char* module, std::initializer_list<const 
 }
 } // namespace
 
-JSValue ps5_react_archive_api(JSContext* ctx) {
-  return pending(ctx, "archives", {"extract", "inspect", "inspectRanges", "cancel", "poll"});
-}
-JSValue ps5_react_package_api(JSContext* ctx) { return pending(ctx, "packages", {"install", "cancel", "poll"}); }
+// Archives: native/ps4/archive_service.cpp.
 JSValue ps5_react_browser_capture_api(JSContext* ctx) { return pending(ctx, "browser", {"capture", "cancel", "poll"}); }
 JSValue ps5_react_lan_api(JSContext* ctx) { return pending(ctx, "lan", {"broadcast", "cancel", "poll"}); }
-JSValue ps5_react_http_server_api(JSContext* ctx) {
-  return pending(ctx, "httpServer", {"start", "stop", "status", "address", "token", "setPage", "respond", "push", "poll"});
-}
+// The local server: shared/http_server_api.cpp (random bytes from native/ps4/random_bytes.c).
 JSValue ps5_react_video_api(JSContext* ctx) { return pending(ctx, "video", {"open", "close", "poll"}); }
 JSValue ps5_react_audio_output_api(JSContext* ctx) { return pending(ctx, "audioOutput", {"capabilities"}); }
 JSValue ps5_react_keyboard_api(JSContext* ctx) {

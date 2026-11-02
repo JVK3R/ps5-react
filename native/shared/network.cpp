@@ -1695,7 +1695,14 @@ void Service::network_loop() {
 } // namespace
 bool start() { return service.start(); }
 void stop() { service.stop(); }
-std::uint32_t enqueue(Request request, std::string& error) { return service.enqueue(std::move(request), error); }
+std::uint32_t enqueue(Request request, std::string& error) {
+  // A window of a file (remoteOffset, crc32) is the PS4 downloader's (ps4/network_sce.cpp).
+  if (request.window || request.has_crc32) {
+    error = "remoteOffset and crc32 are not supported on this console";
+    return 0;
+  }
+  return service.enqueue(std::move(request), error);
+}
 void cancel(std::uint32_t id) { service.cancel(id); }
 std::vector<Snapshot> poll() { return service.poll(); }
 void set_rate_limit(std::uint64_t bytes_per_second) { service.set_rate_limit(bytes_per_second); }

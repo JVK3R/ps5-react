@@ -57,11 +57,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         header = self.headers.get("Range")
         if_range = self.headers.get("If-Range")
         status, extra = 200, [("ETag", ETAG), ("Accept-Ranges", "bytes" if ranged else "none")]
+        end = len(FILE) - 1
         if ranged and header and header.startswith("bytes=") and (not if_range or if_range == ETAG):
-            start = int(header[6:].split("-")[0])
+            first, _, last = header[6:].partition("-")
+            start = int(first)
+            if last:
+                end = min(end, int(last))
             status = 206
-            extra.append(("Content-Range", f"bytes {start}-{len(FILE) - 1}/{len(FILE)}"))
-        body = FILE[start:]
+            extra.append(("Content-Range", f"bytes {start}-{end}/{len(FILE)}"))
+        body = FILE[start:end + 1]
         self.send_response(status)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Length", str(len(body)))
@@ -105,6 +109,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_body(200, b"<!doctype html><p>check</p>", "text/html; charset=utf-8")
         elif path == "/fail500":
             self.send_body(500, b"down")
+        elif path == "/halfbroken":
+            # Every second request answers HTTP 500, as Archive.org's own pick for one item did (0.1.2).
+            if count % 2 == 0:
+                self.send_body(500, b"down")
+            else:
+                self.serve_file(True, False)
         elif path == "/flaky":
             if count <= 2:
                 self.send_body(503, b"busy", extra=[("Retry-After", "0")])
@@ -112,6 +122,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_body(200, b"steady now", "text/plain")
         elif path == "/notfound":
             self.send_body(404, b"missing")
+        elif path.startswith("/img/short/"):
+            # The first answer stops halfway through the picture and closes the connection.
+            body = png(70, 50, 7)
+            if count == 1:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[:len(body) // 2])
+                self.wfile.flush()
+                self.close_connection = True
+            else:
+                self.send_body(200, body, "image/png")
+        elif path.startswith("/img/page/"):
+            # The first answer is an error page sent as 200, the next ones the picture.
+            if count == 1:
+                self.send_body(200, b"<!doctype html><p>busy</p>", "text/html; charset=utf-8")
+            else:
+                self.send_body(200, png(72, 52, 8), "image/png")
         elif path.startswith("/img/"):
             name = path[5:].split(".")[0]
             if name == "missing":

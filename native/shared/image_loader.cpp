@@ -10,7 +10,9 @@
 #if !defined(PROSPERO) || PS5_REACT_NETWORKING
 // PS5_REACT_SCE_HTTP (the PS4): Sony's HTTP client fetches, a blocking request per worker thread, in place of curl.
 #if PS5_REACT_SCE_HTTP
+#include "ps4_log.hpp"
 #include "sce_http.hpp"
+#include <exception>
 #else
 #include <curl/curl.h>
 #endif
@@ -83,8 +85,9 @@ using Clock = std::chrono::steady_clock;
 // Five attempts, 0.5 + 1 + 2 + 4 s apart: a console that briefly cannot connect (Wi-Fi waking, a
 // burst of handshakes refused) recovers instead of failing every image on screen at once.
 #if PS5_REACT_SCE_HTTP
-// The PS4: a worker thread a connection, each blocked on its request.
-constexpr unsigned kConnections = 6, kAttempts = 5;
+// The PS4: a worker thread a connection, each blocked on its request. Six were all held by archive.org, whose
+// pictures answer in 2 to 13 s there, while faster hosts' waited behind them.
+constexpr unsigned kConnections = 10, kAttempts = 5;
 #else
 constexpr unsigned kConnections = 32, kAttempts = 5;
 // IP literals, so the DoH request itself needs no DNS. A network that blocks the first gets the second.
@@ -237,6 +240,10 @@ struct Entry {
   std::int32_t color = -1;
   std::string error;
   unsigned attempts = 0;
+  // Bytes from the encoded or disk cache that do not decode were kept from an earlier launch (an error page, a body
+  // cut short): the fetch thread drops them and fetches the image again, once. Set by the fetch thread, `stale` by
+  // the decoder that found them, each before handing the entry on under the service mutex.
+  bool from_cache = false, undecodable = false, stale = false, refetched = false;
   Clock::time_point retry_at{}, dwell_until{};
   // Render thread only.
   Clock::time_point requested{};
@@ -416,6 +423,7 @@ bool decode(Entry& entry) {
   bool retry = false;
   if (!stbi_info_from_memory(bytes, size, &width, &height, &components)) {
     retry = out_of_memory();
+    entry.undecodable = !retry;
     entry.error = message(entry, retry ? "out of memory to decode" : "not a decodable JPEG or PNG");
   } else if (static_cast<std::uint64_t>(width) * height > kMaxSourcePixels) {
     entry.error = message(entry, std::to_string(width) + "x" + std::to_string(height) +
@@ -434,6 +442,7 @@ bool decode(Entry& entry) {
   entry.body.reset();
   if (!source) {
     retry = out_of_memory();
+    entry.undecodable = !retry;
     entry.error = message(entry, retry ? "out of memory to decode" : "decode failed");
     return !retry;
   }
@@ -454,13 +463,33 @@ std::size_t decode_cost(const Bytes& body) {
   return pixels > kMaxSourcePixels ? 0 : static_cast<std::size_t>(pixels) * kDecodeBytesPerPixel;
 }
 
+// Whether `body` starts as a JPEG or PNG the decoder reads. Only such bytes go to the disk cache: an error page or
+// another format, kept, failed its image at every launch for a week.
+bool image_like(const Bytes& body) {
+  int width = 0, height = 0, components = 0;
+  return stbi_info_from_memory(reinterpret_cast<const stbi_uc*>(body.data), static_cast<int>(body.size), &width, &height,
+                               &components) != 0;
+}
+
 // Encoded responses kept on disk between launches, keyed by a hash of the URL. Each file holds a
 // header (magic, fetch time, URL) and the body; the fetch thread alone touches the directory.
+// MODIFIED (Jobee'sLair PS4 Beta 2.1): the cache's folder and files. On the PS4 every app may open and remove them:
+// made the app's own (0700), other apps' file managers could not delete /data/ps5-react, and one crashed on it.
+#if PS5_REACT_SCE_HTTP
+constexpr mode_t kCacheFolderMode = 0777, kCacheFileMode = 0666;
+#else
+constexpr mode_t kCacheFolderMode = 0700, kCacheFileMode = 0600;
+#endif
+
 class DiskCache {
 public:
   void open(const std::string& directory) {
     directory_ = directory;
     if (directory_.empty() || !make_directories(directory_)) { directory_.clear(); return; }
+#if PS5_REACT_SCE_HTTP
+    // The mode asked for is masked, and a folder an earlier build made stays 0700 until set here.
+    chmod(directory_.c_str(), kCacheFolderMode);
+#endif
     files_.clear(); total_ = 0;
     if (DIR* dir = opendir(directory_.c_str())) {
       while (dirent* item = readdir(dir)) {
@@ -475,6 +504,11 @@ public:
   }
 
   bool has(const std::string& url) { return !directory_.empty() && find(key(url)); }
+
+  // Off: nothing is read or written from here on.
+  void disable() { directory_.clear(); }
+
+  void forget(const std::string& url) { if (!directory_.empty()) remove(key(url)); }
 
   // Null when missing, stale, corrupt or when the heap cannot hold it.
   Body read(const std::string& url) {
@@ -512,7 +546,7 @@ public:
     std::memcpy(header.magic, kMagic, sizeof header.magic);
     header.fetched = std::time(nullptr);
     header.url_size = static_cast<std::uint32_t>(url.size());
-    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, kCacheFileMode);
     if (fd < 0) return;
     const bool ok = ::write(fd, &header, sizeof header) == static_cast<ssize_t>(sizeof header) &&
       ::write(fd, url.data(), url.size()) == static_cast<ssize_t>(url.size()) &&
@@ -542,7 +576,7 @@ private:
     for (std::size_t at = 1; at != std::string::npos;) {
       at = directory.find('/', at + 1);
       const std::string part = directory.substr(0, at);
-      if (mkdir(part.c_str(), 0700) != 0 && errno != EEXIST) return false;
+      if (mkdir(part.c_str(), kCacheFolderMode) != 0 && errno != EEXIST) return false;
     }
     return true;
   }
@@ -843,11 +877,23 @@ private:
 
   // Fetch thread: serves the entry from cached bytes, joins a transfer of its URL, or starts one.
   void start_fetch(EntryPtr entry, unsigned& active) {
-    if (auto body = cached(entry->url)) { ++counters.encoded_hits; decode_later({std::move(entry)}, body); return; }
-    if (auto body = disk_.read(entry->url)) {
-      ++counters.disk_hits;
-      remember(entry->url, body);
+    entry->from_cache = false;
+    if (entry->stale) {
+      entry->stale = false;
+      entry->refetched = true;
+      std::erase_if(encoded_, [&](const Encoded& e) { return e.url == entry->url; });
+      disk_.forget(entry->url);
+      network::platform_log(("images: a kept copy of " + host_of(entry->url) + "'s image did not decode; fetching it again").c_str());
+    } else if (auto body = cached(entry->url)) {
+      ++counters.encoded_hits;
+      entry->from_cache = true;
       decode_later({std::move(entry)}, body);
+      return;
+    } else if (auto kept = disk_.read(entry->url)) {
+      ++counters.disk_hits;
+      entry->from_cache = true;
+      remember(entry->url, kept);
+      decode_later({std::move(entry)}, kept);
       return;
     }
     for (Transfer& t : transfers_) if (busy(t) && t.url == entry->url) {
@@ -918,22 +964,43 @@ private:
     sce_http::Client client;
     while (true) {
       Transfer* t = nullptr;
-      {
-        std::unique_lock lock(http_mutex_);
-        http_wake_.wait(lock, [&] { return http_stopping_ || !sending_.empty(); });
-        if (http_stopping_) break;
-        t = sending_.front();
-        sending_.pop_front();
+      // Something thrown here ended the app (0.1.0 Beta 1: std::terminate on this thread about 8 s after launch, as
+      // the covers first loaded): the transfer fails instead, to be tried again, and the log says what was thrown.
+      try {
+        {
+          std::unique_lock lock(http_mutex_);
+          http_wake_.wait(lock, [&] { return http_stopping_ || !sending_.empty(); });
+          if (http_stopping_) break;
+          t = sending_.front();
+          sending_.pop_front();
+        }
+        sce_http::Exchange x;
+        x.url = t->url;
+        const bool ok = client.perform(x, [&](const char* data, std::size_t size) {
+          return take(*t, data, size, t->limit.load(), x.length_known ? x.content_length : 0);
+        }, &t->abandon);
+        t->status = x.status;
+        t->failed = !ok;
+        t->transient = x.transient;
+        t->reason = x.error;
+        // Sony's client ends a body the server closed early like a whole one; curl calls that a partial file. Short
+        // of its Content-Length, it is tried again and never kept on disk.
+        if (ok && !x.stopped && x.length_known && t->body.size < x.content_length) {
+          t->failed = t->transient = true;
+          t->reason = "the connection closed after " + std::to_string(t->body.size) + " of " +
+                      std::to_string(x.content_length) + " bytes";
+        }
+      } catch (const std::exception& error) {
+        ps4_log::write("[PS4-REACT] images: a transfer threw: %s", error.what());
+        if (t) t->failed = t->transient = true;
+      } catch (...) {
+        ps4_log::write("[PS4-REACT] images: a transfer threw something not an exception");
+        if (t) t->failed = t->transient = true;
       }
-      sce_http::Exchange x;
-      x.url = t->url;
-      const bool ok = client.perform(x, [&](const char* data, std::size_t size) {
-        return take(*t, data, size, t->limit.load(), x.length_known ? x.content_length : 0);
-      }, &t->abandon);
-      t->status = x.status;
-      t->failed = !ok;
-      t->transient = x.transient;
-      t->reason = x.error;
+      if (!t) {
+        usleep(100 * 1000);
+        continue;
+      }
       { std::lock_guard lock(http_mutex_); done_.push_back(t); }
       done_wake_.notify_all();
     }
@@ -1060,11 +1127,11 @@ private:
     else count_request(t.url, warm && t.overflow ? std::string() : reason,
                        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t.started).count(), t.body.size);
     if (reason.empty() && entries.empty()) {
-      disk_.write(t.url, t.body);
+      if (image_like(t.body)) disk_.write(t.url, t.body);
     } else if (reason.empty()) {
       Body body = std::make_shared<const Bytes>(std::move(t.body));
       remember(t.url, body);
-      disk_.write(t.url, *body);
+      if (image_like(*body)) disk_.write(t.url, *body);
       decode_later(std::move(entries), body);
     } else {
       std::lock_guard lock(mutex_);
@@ -1085,9 +1152,23 @@ private:
 
   void fetch_loop() {
     name_thread("img-fetch");
+#if PS5_REACT_SCE_HTTP
+    // MODIFIED (Jobee'sLair PS4 Beta 2.1): something thrown here ended the app (std::bad_alloc building a cache file's
+    // name, twice in Beta 2's first hours). The disk cache is left out, or the round given up, and the log says so.
+    try {
+      disk_.open(cache_directory_);
+    } catch (const std::exception& error) {
+      ps4_log::write("[PS4-REACT] images: opening the disk cache threw: %s; pictures come from the network only", error.what());
+      disk_.disable();
+    }
+#else
     disk_.open(cache_directory_);
+#endif
     unsigned active = 0, warming = 0;
     while (true) {
+#if PS5_REACT_SCE_HTTP
+      try {
+#endif
       std::vector<EntryPtr> starting;
       bool idle = false;
       const unsigned connections = network::downloading() ? kDownloadConnections : kConnections;
@@ -1136,8 +1217,19 @@ private:
       }
       for (Transfer* t : finished) {
         if (t->warm) --warming;
-        complete(*t);
         --active;
+        try {
+          complete(*t);
+        } catch (const std::exception& error) {
+          ps4_log::write("[PS4-REACT] images: finishing a transfer threw: %s", error.what());
+        }
+      }
+      } catch (const std::exception& error) {
+        ps4_log::write("[PS4-REACT] images: a fetch round threw: %s", error.what());
+        usleep(100 * 1000);
+      } catch (...) {
+        ps4_log::write("[PS4-REACT] images: a fetch round threw something not an exception");
+        usleep(100 * 1000);
       }
     }
     for (Transfer& t : transfers_) if (busy(t)) { t.abandon = true; t.entries.clear(); t.warm = false; }
@@ -1181,7 +1273,17 @@ private:
         decoding_ += entry->decode_cost;
       }
       const auto started = Clock::now();
+#if PS5_REACT_SCE_HTTP
+      // A decode that throws (the heap refused) is one that ran out of heap: tried again later, never the app's end.
+      bool decoded = false;
+      try {
+        decoded = decode(*entry);
+      } catch (const std::exception& error) {
+        ps4_log::write("[PS4-REACT] images: a decode threw: %s", error.what());
+      }
+#else
       const bool decoded = decode(*entry);
+#endif
       counters.decode_us += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count();
       // Out of heap: fetched again (usually from the encoded or disk cache) once memory may be free, and the
       // cache gives up its unused images meanwhile (kShortOfHeap).
@@ -1191,14 +1293,21 @@ private:
         entry->error.clear();
         entry->retry_at = Clock::now() + std::chrono::seconds(entry->attempts);
       }
+      // A kept copy that does not decode: the fetch thread drops it and fetches the image again.
+      const bool refetch = !retry && entry->undecodable && entry->from_cache && !entry->refetched;
+      if (refetch) {
+        entry->error.clear();
+        entry->undecodable = false;
+        entry->stale = true;
+      }
       {
         std::lock_guard lock(mutex_);
         decoding_ -= entry->decode_cost;
-        if (retry) fetches_.push_back(std::move(entry));
+        if (retry || refetch) fetches_.push_back(std::move(entry));
         else finished_.push_back(std::move(entry));
       }
       wake_.notify_all();
-      if (retry) wakeup();
+      if (retry || refetch) wakeup();
     }
   }
 

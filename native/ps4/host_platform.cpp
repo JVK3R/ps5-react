@@ -123,9 +123,20 @@ bool send_payload(const char*, int, const std::string&, bool, std::string&, std:
   return false;
 }
 
+// The firmware as the console says it ("11.00", "6.72"): the system software version's number is binary-coded
+// decimal, 0x11000001 for 11.00.
+extern "C" int sceKernelGetSystemSwVersion(void* version);
+
 void device_info(DeviceInfo& info) {
   std::snprintf(info.model, sizeof info.model, "PS4");
   std::snprintf(info.language, sizeof info.language, "en-US");
+  struct {
+    std::size_t size;
+    char text[0x1C];
+    std::uint32_t number;
+  } version{sizeof version, {}, 0};
+  if (sceKernelGetSystemSwVersion(&version) == 0 && version.number)
+    std::snprintf(info.firmware, sizeof info.firmware, "%x.%02x", version.number >> 24, (version.number >> 16) & 0xFF);
 }
 
 bool foreground_user(User& user) {

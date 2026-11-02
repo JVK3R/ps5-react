@@ -86,6 +86,7 @@ bool event_name(const std::string& name);
 std::string local_address();
 // `bytes` random bytes as lowercase base-32 text, for a session cookie; empty when none could be had.
 // From OpenSSL's RAND_bytes, which the title's TLS already uses: arc4random_buf is exported to titles
-// only by libScePosixForWebKit, and calling it there faulted the title.
+// only by libScePosixForWebKit, and calling it there faulted the title. On the PS4 (no OpenSSL there), from the
+// console's libSceRandom (native/ps4/random_bytes.c).
 std::string random_token(std::size_t bytes);
 } // namespace http_server

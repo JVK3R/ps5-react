@@ -13,8 +13,11 @@
 #include "image_loader.hpp"
 #include "js_heap.hpp"
 #include "network.hpp"
+#include "packages.hpp"
 #include "ps4_log.hpp"
 #include "ps4_platform.hpp"
+#include "removals.hpp"
+#include "service_host.hpp"
 #include "render_workers.hpp"
 #include "text_shaper.hpp"
 #include <algorithm>
@@ -22,13 +25,17 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <csignal>
+#include <cxxabi.h>
+#include <exception>
 #include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
 #include <time.h>
+#include <typeinfo>
 #include <unistd.h>
 
 extern "C" {
@@ -42,6 +49,9 @@ void er_register_assets(void);
 extern const char ps4_react_bundle[];
 extern const unsigned ps4_react_bundle_size;
 void ps4_crash_install(int fd);
+// archive_service.cpp: the tasks following the background service's unpacks stop as the app closes.
+void ps4_archives_stop();
+int ps4_stat_layout_is_toolchains(void);
 }
 #include <orbis/Pad.h>
 #include <orbis/SystemService.h>
@@ -273,6 +283,20 @@ bool call_global(const char* name, const char* argument) {
   return ok;
 }
 
+// libc++abi ends the app over an exception nothing catches without a word in the log (0.1.0 Beta 1's crash about
+// 8 s after launch): the log names the exception's type and, for the standard library's own, its reason.
+[[noreturn]] void log_terminate() {
+  const std::type_info* type = abi::__cxa_current_exception_type();
+  const char* name = type ? type->name() : "";
+  const char* reason = "";
+  for (const char* known : {"system_error", "bad_alloc", "runtime_error", "logic_error", "length_error", "out_of_range",
+                            "invalid_argument", "bad_function_call"})
+    if (std::strstr(name, known))
+      if (void* thrown = abi::__cxa_current_primary_exception()) reason = static_cast<std::exception*>(thrown)->what();
+  ps4_log::write("[PS4-REACT] terminate: %s %s", *name ? name : "no exception", reason);
+  std::abort();
+}
+
 } // namespace
 
 int main() {
@@ -281,10 +305,12 @@ int main() {
   // What the C and C++ libraries print just before they end the app (a failed check, libc++'s reason for
   // terminating) goes to the log as well.
   if (ps4_log::fd() >= 0) dup2(ps4_log::fd(), STDERR_FILENO);
+  std::set_terminate(log_terminate);
   ps4_log::write("[PS4-REACT] flexible memory free %.1f MiB", flexible_free_mib());
   // A write to a socket the far end closed raises SIGPIPE, which would end the app; nothing here wants it.
   signal(SIGPIPE, SIG_IGN);
   if (!ps4_platform::prepare_storage()) ps4_log::write("[PS4-REACT] data folder not made under %s", ps4_platform::data_root());
+  ps4_log::write("[PS4-REACT] files: the console's struct stat is %s", ps4_stat_layout_is_toolchains() ? "the toolchain's" : "FreeBSD's");
   app_pack::open(ps4_platform::data_root());
   sceSystemServiceHideSplashScreen();
   sceUserServiceInitialize(nullptr);
@@ -319,6 +345,8 @@ int main() {
   if (online) ps5_react_start_images();
   ps4_log::write("[PS4-REACT] network=%d %s, flexible memory free %.1f MiB", online, network::version(), flexible_free_mib());
   ps5_react_start_sound();
+  // The background unpacker (JOBE00002), checked and started once the store is up.
+  service::start();
   ErRuntimeConfig cfg = {};
   cfg.screen_width = kWidth;
   cfg.screen_height = kHeight;
@@ -442,6 +470,10 @@ int main() {
   }
   ps4_log::write("[PS4-REACT] exit");
   ps5_react_stop_images();
+  ps4_archives_stop();
+  service::stop();
+  packages::stop();
+  removals::stop();
   er_runtime_shutdown();
   network::stop();
   text_shaper::shutdown();

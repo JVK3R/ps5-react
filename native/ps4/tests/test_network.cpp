@@ -3,8 +3,10 @@
 // Additional attribution term: see LICENSE-ATTRIBUTION.
 // Drives native/ps4/network_sce.cpp (with the curl stand-in for Sony's client) against server.py.
 #include "network.hpp"
+#include "crc32.hpp"
 #include "image_loader.hpp"
 #include "sha256.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -78,6 +80,20 @@ static bool exists(const std::string& path) {
 static std::uint64_t file_size(const std::string& path) {
   struct stat st{};
   return stat(path.c_str(), &st) == 0 ? static_cast<std::uint64_t>(st.st_size) : 0;
+}
+
+// server.py's file, byte for byte: its bytes [from, from + size).
+static std::string served(std::uint64_t from, std::uint64_t size) {
+  std::string out(size, '\0');
+  for (std::uint64_t i = 0; i < size; ++i) out[i] = static_cast<char>(((from + i) * 7 + ((from + i) >> 9)) & 255);
+  return out;
+}
+
+static std::string contents(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::ostringstream out;
+  out << in.rdbuf();
+  return out.str();
 }
 
 static network::Request download(const std::string& path, const std::string& destination) {
@@ -155,10 +171,92 @@ int main(int argc, char** argv) {
     check(s.state == "failed" && s.error == "SHA-256 mismatch" && !exists(dir + "/bad.bin.part") && !exists(dir + "/bad.bin"),
           "a wrong SHA-256 fails and removes the partial file (" + s.error + ")");
   }
+  // A window of the file (a package stored in an archive): only its bytes, in pieces, checked by CRC-32 as they come.
+  {
+    const std::uint64_t skip = 777, size = size_expected - skip - 1000;
+    const std::string want = served(skip, size);
+    const std::uint32_t crc = crc::update(0, want.data(), want.size());
+    const std::string target = dir + "/window.bin";
+    auto r = download("/slowfile", target);
+    r.window = true;
+    r.remote_offset = skip;
+    r.expected_bytes = size;
+    r.has_crc32 = true;
+    r.crc32 = crc;
+    unsigned most = 0;
+    const auto first = run(r, [&](const network::Snapshot& s) {
+      most = std::max(most, s.connections);
+      return s.written >= 1024 * 1024;
+    });
+    check(first.state == "cancelled" && most > 1 && exists(target + ".resume"),
+          "a window comes in pieces over " + std::to_string(most) + " connections, and stops part way (" + first.state + ")");
+    const auto second = run(r);
+    check(second.state == "completed" && second.total == size && contents(target) == want,
+          "the window resumed: its bytes exactly, its CRC-32 from pieces read back and pieces as they came (" + second.state + " " +
+              second.error + ")");
+  }
+  {
+    // Under the size downloads go in pieces from: one connection, asking for the window's bytes only.
+    const std::uint64_t skip = 5000, size = 300000;
+    const std::string want = served(skip, size);
+    auto r = download("/file", dir + "/small-window.bin");
+    r.window = true;
+    r.remote_offset = skip;
+    r.expected_bytes = size;
+    r.has_crc32 = true;
+    r.crc32 = crc::update(0, want.data(), want.size());
+    const auto s = run(r);
+    check(s.state == "completed" && contents(dir + "/small-window.bin") == want && s.connections <= 1,
+          "a small window over one connection, its bytes exactly (" + s.state + " " + s.error + ")");
+  }
+  {
+    auto r = download("/file", dir + "/bad-window.bin");
+    r.window = true;
+    r.remote_offset = 777;
+    r.expected_bytes = size_expected - 777;
+    r.has_crc32 = true;
+    r.crc32 = 0x12345678;
+    const auto s = run(r);
+    check(s.state == "failed" && s.error.find("CRC-32") != std::string::npos && !exists(dir + "/bad-window.bin.part") &&
+              !exists(dir + "/bad-window.bin"),
+          "a wrong CRC-32 fails and removes the partial file (" + s.error + ")");
+  }
+  {
+    auto r = download("/file", dir + "/past-end.bin");
+    r.window = true;
+    r.remote_offset = 2 * 1024 * 1024;
+    r.expected_bytes = 2 * 1024 * 1024;
+    const auto s = run(r);
+    check(s.state == "failed" && s.error.find("shorter than the archive") != std::string::npos,
+          "a window past the file's end is refused (" + s.error + ")");
+  }
+  {
+    auto r = download("/norange", dir + "/norange-window.bin");
+    r.window = true;
+    r.remote_offset = 777;
+    r.expected_bytes = 300000;
+    const auto s = run(r);
+    check(s.state == "failed" && s.error.find("does not send part of a file") != std::string::npos,
+          "a server that only sends whole files can't give a window (" + s.error + ")");
+  }
+  {
+    auto r = download("/file", dir + "/whole-crc.bin");
+    r.has_crc32 = true;
+    const std::string want = served(0, size_expected);
+    r.crc32 = crc::update(0, want.data(), want.size());
+    const auto s = run(r);
+    check(s.state == "completed" && file_sha(dir + "/whole-crc.bin") == digest, "a whole file checked by its CRC-32 (" + s.error + ")");
+  }
   for (const char* path : {"/slowfile", "/norange?slow=1"}) {
     const std::string target = dir + (path[1] == 's' ? "/resumed.bin" : "/restarted.bin");
     auto r = download(path, target);
-    const auto first = run(r, [](const network::Snapshot& s) { return s.written >= 1024 * 1024; });
+    unsigned most = 0;
+    const auto first = run(r, [&](const network::Snapshot& s) {
+      most = std::max(most, s.connections);
+      return s.written >= 1024 * 1024;
+    });
+    // A server that answers ranges sends the file over several connections; one that does not, over one.
+    check(path[1] == 's' ? most > 1 : most == 1, std::string(path) + ": " + std::to_string(most) + " connections at once");
     const std::uint64_t kept = file_size(target + ".part");
     check(first.state == "cancelled" && kept >= 1024 * 1024 && exists(target + ".resume"),
           std::string(path) + ": cancelled part way, .part and .resume kept (" + first.state + ", " + std::to_string(kept) + " bytes)");
@@ -193,6 +291,31 @@ int main(int argc, char** argv) {
     const auto s = run(r);
     check(s.state == "completed" && file_sha(dir + "/mirrored.bin") == digest && s.retries >= 1,
           "a refused primary falls to the mirror (" + s.state + " " + s.error + ")");
+  }
+  {
+    // 0.1.2: a primary that answers every request HTTP 500: the mirror answers the range, and the file comes in pieces
+    // from it.
+    auto r = download("/fail500", dir + "/broken-primary.bin");
+    r.mirrors = {base + "/file"};
+    r.sha256 = digest;
+    unsigned most = 0;
+    const auto s = run(r, [&](const network::Snapshot& snapshot) {
+      most = std::max(most, snapshot.connections);
+      return false;
+    });
+    check(s.state == "completed" && file_sha(dir + "/broken-primary.bin") == digest && most > 1,
+          "a primary answering HTTP 500: the file in pieces over " + std::to_string(most) + " connections from the mirror (" +
+              s.state + " " + s.error + ")");
+  }
+  {
+    // A primary that answers every second piece HTTP 500: each failed piece is asked of the mirror, and none fails.
+    auto r = download("/halfbroken", dir + "/half-broken.bin");
+    r.mirrors = {base + "/file"};
+    r.sha256 = digest;
+    const auto s = run(r);
+    check(s.state == "completed" && file_sha(dir + "/half-broken.bin") == digest && s.retries >= 1,
+          "a primary failing between pieces: its pieces go to the mirror, " + std::to_string(s.retries) + " retries (" + s.state +
+              " " + s.error + ")");
   }
   {
     const auto s = run(download("/file", whole));
