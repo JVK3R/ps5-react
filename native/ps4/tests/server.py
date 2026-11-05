@@ -15,6 +15,7 @@ import zlib
 FILE = bytes((i * 7 + (i >> 9)) & 255 for i in range(3 * 1024 * 1024 + 123))
 ETAG = '"' + hashlib.sha256(FILE).hexdigest()[:16] + '"'
 counts = {}
+crowd = [0]
 lock = threading.Lock()
 
 
@@ -75,7 +76,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             for i in range(0, len(body), 64 * 1024):
                 self.wfile.write(body[i:i + 64 * 1024])
-                if slow:
+                # Between chunks only: an answer sent whole is done (/crowded counts it out at once).
+                if slow and i + 64 * 1024 < len(body):
                     time.sleep(0.05)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -115,6 +117,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_body(500, b"down")
             else:
                 self.serve_file(True, False)
+        elif path == "/crowded":
+            # HTTP 429 to any request beyond two at once, as TorBox's CDN answered a download over eight (0.1.3).
+            with lock:
+                busy = crowd[0] >= 2
+                if not busy:
+                    crowd[0] += 1
+            if busy:
+                self.send_body(429, b"too many requests")
+            else:
+                try:
+                    self.serve_file(True, True)
+                finally:
+                    with lock:
+                        crowd[0] -= 1
         elif path == "/flaky":
             if count <= 2:
                 self.send_body(503, b"busy", extra=[("Retry-After", "0")])

@@ -11,7 +11,10 @@
 #include "ps4_log.hpp"
 #include "service_host.hpp"
 #include "worker_thread.hpp"
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -239,7 +242,10 @@ JSValue extract(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   return JS_NewUint32(ctx, task->id);
 }
 
-// The archive's kind from its first bytes (a download in progress too): RAR, 7z and ZIP all go to the service.
+// The file's kind from its first bytes (a download in progress too): RAR, 7z and ZIP all go to the service.
+// Beta 3: a PS4 package too ("\x7F" "CNT", with the title id from its content id at 0x40, as
+// native/shared/archive_preflight.cpp reads it): a file the host never named (a queued debrid download) stayed a
+// ".binary" the app called "not a game it can install", though it installed once renamed .pkg.
 JSValue inspect(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   if (argc < 1 || !JS_IsArray(argv[0])) return JS_ThrowTypeError(ctx, "archives.inspect: expected sources");
   std::string path;
@@ -247,19 +253,50 @@ JSValue inspect(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   const bool ok = app_path(ctx, first, path);
   JS_FreeValue(ctx, first);
   if (!ok) return JS_ThrowTypeError(ctx, "archives.inspect: source path is not allowed");
-  unsigned char head[8] = {};
+  unsigned char head[0x7C] = {};
   const int fd = ::open(path.c_str(), O_RDONLY);
-  const ssize_t got = fd >= 0 ? ::read(fd, head, sizeof head) : -1;
+  ssize_t got = 0;
+  while (fd >= 0 && got < static_cast<ssize_t>(sizeof head)) {
+    const ssize_t n = ::read(fd, head + got, sizeof head - static_cast<std::size_t>(got));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    got += n;
+  }
   if (fd >= 0) ::close(fd);
   const char *kind = "";
   const char* refusal = "";
+  std::string title;
+  // What a package is for, from its header (big-endian, as LibOrbisPkg reads it): its content type at 0x74 (0x1A a
+  // game, which Jobee'sLair's own package shows; 0x1B an add-on, 0x1C an add-on's license) and its flags at 0x78 (a
+  // patch's: first 0x00100000, later ones 0x40000000). A file's name can't say: GTA V's 1.7 MB pre-order bonus read
+  // as the game, installed with no game, and waited in the console's Downloads as an add-on.
+  const char* content_kind = "";
   if (got >= 7 && !std::memcmp(head, "Rar!\x1a\x07", 6)) kind = "rar";
   else if (got >= 6 && !std::memcmp(head, "7z\xbc\xaf\x27\x1c", 6)) kind = "7z";
   else if (got >= 4 && !std::memcmp(head, "PK\x03\x04", 4)) kind = "zip";
+  else if (got >= 4 && !std::memcmp(head, "\x7F" "CNT", 4)) {
+    kind = "pkg";
+    const char* content = reinterpret_cast<const char*>(head) + 0x40;
+    if (got >= 0x40 + 36 && content[6] == '-') {
+      title.assign(content + 7, 9);
+      const bool valid = std::all_of(title.begin(), title.begin() + 4, [](char c) { return c >= 'A' && c <= 'Z'; }) &&
+                         std::all_of(title.begin() + 4, title.end(), [](char c) { return c >= '0' && c <= '9'; });
+      if (!valid) title.clear();
+    }
+    if (got >= static_cast<ssize_t>(sizeof head)) {
+      const auto u32 = [&](std::size_t at) {
+        return static_cast<std::uint32_t>(head[at]) << 24 | static_cast<std::uint32_t>(head[at + 1]) << 16 |
+               static_cast<std::uint32_t>(head[at + 2]) << 8 | static_cast<std::uint32_t>(head[at + 3]);
+      };
+      const std::uint32_t type = u32(0x74), flags = u32(0x78);
+      content_kind = type == 0x1B || type == 0x1C ? "addon" : type == 0x1A ? (flags & 0x40100000u ? "patch" : "game") : "";
+    }
+  }
   JSValue out = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, out, "kind", JS_NewString(ctx, kind));
   JS_SetPropertyStr(ctx, out, "refusal", JS_NewString(ctx, refusal));
-  JS_SetPropertyStr(ctx, out, "title", JS_NewString(ctx, ""));
+  JS_SetPropertyStr(ctx, out, "title", JS_NewString(ctx, title.c_str()));
+  JS_SetPropertyStr(ctx, out, "content", JS_NewString(ctx, content_kind));
   return out;
 }
 

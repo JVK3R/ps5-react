@@ -569,6 +569,24 @@ export const Packages = Object.freeze({
     const id = host().packages.install(path, name);
     return networkTask(id, 'Packages.install', path, 'packages');
   },
+  /** PS4: which of `titleIds` (CUSA00000) the console holds, as {id: boolean}, or null when it can't say. With
+   * `only` "game", the game itself: an update or listing of it alone doesn't count. */
+  installed: (titleIds, only) => host().packages?.installed?.(titleIds, ...(only ? [only] : [])) ?? null,
+  /** PS4: a package at a web address, downloaded and installed by the console itself (it goes on with the app closed
+   * or a game running): {url, name, contentId, type: "PS4GD" | "PS4AC" | "PS4AL", size} -> the console's task
+   * number, -2 when it already has the title. Null where there is no such downloader. */
+  fetch: (request) => host().packages?.fetch?.(request) ?? null,
+  /** PS4: a fetch's task as the console reports it, {transferred, length, error}, or null once it no longer lists it. */
+  progress: (task) => host().packages?.progress?.(task) ?? null,
+  /** PS4: Jobee'sLair's own package (the PS4 won't install it over the app), handed to the background service to
+   * install once the app has closed: {path, name, relaunch, done, failed} -> "" when it took it, else why not. Null
+   * where there is no such service. */
+  updateSelf: (request) => host().packages?.updateSelf?.(request) ?? null,
+  /** PS4 test build 9: the background service's downloads (JoRAR /v1/fetch): `service("POST", "/v1/fetch", json)` ->
+   * {status, body} (status 0 when the service doesn't answer). Null where there is no such service. */
+  service: (method, path, body = "") => host().packages?.service?.(method, path, body) ?? null,
+  /** PS4: the real path of an app path (/download0/... -> /data/ps5-react/JOBE00001/...), or null. */
+  realPath: (path) => host().packages?.realPath?.(path) ?? null,
 });
 
 /**

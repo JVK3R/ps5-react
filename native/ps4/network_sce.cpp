@@ -43,7 +43,20 @@ constexpr unsigned kWorkers = 4, kMaxDownloads = 2, kMaxJobs = 8, kAttempts = 8;
 #define PS4_REACT_PIECE (8ull << 20)
 #define PS4_REACT_PARALLEL_FROM (16ull << 20)
 #endif
+// PS4 Beta 3 tried sixteen: TorBox's CDN refused six of them at once (HTTP 429) and the other ten went at half the
+// speed each, the same 11-13 MB/s in all, so eight it stays.
 constexpr unsigned kConnections = 8;
+// PS4 Beta 4: an Archive.org file takes more. One Archive.org connection moves about 0.6 MB/s on the PS4 (players'
+// logs, November 2026), so eight left most lines idle, and Archive.org's servers turn away ranges past about a dozen
+// connections each (what the PS5's curl window learned, which is how the PS5 fills a line from them). Twelve on one
+// server, six a server over the file's own servers (the mirrors state/download-sources.js names), 24 at most.
+constexpr unsigned kArchiveAlone = 12, kArchivePerServer = 6, kArchiveConnections = 24;
+// PS4 Beta 3: each connection writes its bytes 2 MiB at a time. Written as they came (64 KiB from each of eight
+// connections in turn), a file lay on the console's hard drive in interleaved slivers, and the console's installer,
+// which reads it back in order, installed such packages at 6-15 MB/s where unpacked ones (written in order) went at
+// 13-35 (players' logs, 2026-11-02). At 1 MiB, the same console installed a downloaded package at 18 MB/s, where it
+// had taken one at 6 and an unpacked one at 23.
+constexpr std::size_t kWriteChunk = 2 << 20;
 constexpr std::uint64_t kPiece = PS4_REACT_PIECE, kParallelFrom = PS4_REACT_PARALLEL_FROM;
 
 struct Job {
@@ -132,6 +145,18 @@ void set_state(Job& job, const char* state) {
 }
 
 bool congested(int status) { return status == 408 || status == 429 || (status >= 500 && status <= 599); }
+
+bool archive_host(const std::string& url) {
+  const std::string host = host_of(url);
+  return host == "archive.org" || (host.size() > 12 && host.compare(host.size() - 12, 12, ".archive.org") == 0);
+}
+
+// The connections a download in pieces takes: Archive.org's by its servers, any other's kConnections.
+unsigned connections_for(const Request& r) {
+  if (!archive_host(r.url)) return std::min(r.connections, kConnections);
+  const auto servers = static_cast<unsigned>(1 + r.mirrors.size());
+  return std::min(r.connections, servers < 2 ? kArchiveAlone : std::min(kArchiveConnections, kArchivePerServer * servers));
+}
 
 unsigned retry_after(const sce_http::Exchange& x) {
   unsigned seconds = 0;
@@ -414,6 +439,9 @@ void fetch_pieces(Pieces& p, sce_http::Client& client, unsigned home) {
   const Request& r = p.job.request;
   const std::size_t servers = p.urls.size();
   const unsigned attempts = kAttempts + 4 * static_cast<unsigned>(servers - 1);
+  // The bytes come in here and go to the file kWriteChunk at a time, from `at - pending.size()` on.
+  std::vector<char> pending;
+  pending.reserve(kWriteChunk);
   for (;;) {
     std::size_t index;
     {
@@ -436,6 +464,22 @@ void fetch_pieces(Pieces& p, sce_http::Client& client, unsigned home) {
       x.headers.push_back("Range: bytes=" + std::to_string(p.skip + at) + "-" + std::to_string(p.skip + last));
       std::string refused;
       bool unwritten = false;
+      pending.clear();
+      const auto flush = [&] {
+        for (std::size_t done = 0; done < pending.size();) {
+          const ssize_t wrote = pwrite(p.fd, pending.data() + done, pending.size() - done,
+                                       static_cast<off_t>(at - pending.size() + done));
+          if (wrote < 0 && errno == EINTR) continue;
+          if (wrote <= 0) {
+            refused = system_error("write partial file");
+            unwritten = true;
+            return false;
+          }
+          done += static_cast<std::size_t>(wrote);
+        }
+        pending.clear();
+        return true;
+      };
       const auto head = [&] {
         std::uint64_t from = 0, whole = 0;
         if (x.status == 206 && content_range(x.header("content-range"), from, whole) && from == p.skip + at && whole == p.whole) return true;
@@ -449,23 +493,43 @@ void fetch_pieces(Pieces& p, sce_http::Client& client, unsigned home) {
         // Never past the piece: a server that sends more is stopped there.
         const bool beyond = size > last + 1 - at;
         if (beyond) size = static_cast<std::size_t>(last + 1 - at);
-        for (std::size_t done = 0; done < size;) {
-          const ssize_t wrote = pwrite(p.fd, data + done, size - done, static_cast<off_t>(at + done));
-          if (wrote < 0 && errno == EINTR) continue;
-          if (wrote <= 0) {
-            refused = system_error("write partial file");
-            unwritten = true;
-            return false;
-          }
-          done += static_cast<std::size_t>(wrote);
-        }
+        pending.insert(pending.end(), data, data + size);
         if (r.has_crc32) crc = crc::update(crc, data, size);
         at += size;
+        if (pending.size() >= kWriteChunk && !flush()) return false;
         show(p, static_cast<std::int64_t>(size));
         pace(size, p.job);
         return !p.job.cancelled && !beyond;
       }, &p.job.cancelled, head);
+      // What came before the request ended goes to the file before anything else is decided: a retry asks the
+      // server from `at` on, and a piece is only counted in hand once all of it is written.
+      if (!pending.empty() && !flush()) {
+        failure = refused;
+        break;
+      }
       if (p.job.cancelled || at > last) break;
+      // 0.1.3 (PS4 Beta 3): HTTP 429 asks for fewer connections at once (TorBox's CDN to a resumed download's eight:
+      // every one was refused within 50 ms and a piece ran out of tries). This connection hands its piece back and
+      // stops, unless it is the last one fetching, which waits and asks again as before. PS4 Beta 4: so does one
+      // Sony's pools have no room for (an Archive.org download's many connections beside the pictures').
+      const bool no_room = !ok && x.error.find("out of memory") != std::string::npos;
+      if ((ok && x.status == 429) || no_room) {
+        bool shed = false;
+        {
+          std::lock_guard lock(p.mutex);
+          if (p.live > 1) {
+            --p.live;
+            p.resume.pieces[index] = '0';
+            shed = true;
+          }
+        }
+        if (shed) {
+          if (at > first) show(p, -static_cast<std::int64_t>(at - first));
+          ps4_log::write("[PS4-REACT] download: %s; one connection stops", no_room ? ("no room for another connection (" + x.error + ")").c_str()
+                                                                                    : (host_of(x.url) + " asked for fewer connections (HTTP 429)").c_str());
+          return;
+        }
+      }
       // A server that refuses the piece (no range, denied) is a failure when it is the only one; with mirrors the
       // next is asked. A write that failed is the drive's, whichever server sent the bytes.
       if (!refused.empty() && x.status && (unwritten || servers < 2 || attempt >= attempts)) {
@@ -487,10 +551,12 @@ void fetch_pieces(Pieces& p, sce_http::Client& client, unsigned home) {
       const unsigned round = static_cast<unsigned>((attempt + servers - 1) / servers);
       if (!wait_retry(p.job, round, retry_after(x))) break;
     }
-    if (at <= last) show(p, -static_cast<std::int64_t>(at - first));
+    // All of it came and all of it is written (a piece whose last bytes could not be written is not in hand).
+    const bool whole = at > last && failure.empty();
+    if (!whole) show(p, -static_cast<std::int64_t>(at - first));
     std::lock_guard lock(p.mutex);
     --p.live;
-    if (at <= last) {
+    if (!whole) {
       p.resume.pieces[index] = '0';
       if (p.error.empty()) p.error = failure;
       return;
@@ -530,7 +596,7 @@ enum class Outcome { single, done, failed };
 Outcome run_parallel(Job& job, sce_http::Client& client, int fd, Resume& resume, std::uint64_t part_size,
                      const std::string& checkpoint, std::uint64_t& total, std::uint32_t& crc_out) {
   const Request& r = job.request;
-  const unsigned connections = std::min(r.connections, kConnections);
+  const unsigned connections = connections_for(r);
   if (connections < 2) return Outcome::single;
   // The request's address, then its mirrors: the first that answers a range serves the probe.
   std::vector<std::string> sources{r.url};
@@ -577,6 +643,10 @@ Outcome run_parallel(Job& job, sce_http::Client& client, int fd, Resume& resume,
   if (resume.total == whole && resume.validator == validator && resume.pieces.size() == count) {
     held = resume.pieces;
     std::replace(held.begin(), held.end(), 'w', '0');
+    // PS4 test build 11: a piece past the .part's end is not in it, whatever the .resume says (a .part deleted under
+    // the background service left a .resume claiming 295 pieces).
+    for (std::size_t i = 0; i < count; ++i)
+      if (held[i] == '1' && std::min(whole, (i + 1) * kPiece) > part_size) held[i] = '0';
   } else if (resume.total == whole && resume.validator == validator && resume.pieces.empty()) {
     for (std::size_t i = 0; i < count; ++i)
       if (std::min(whole, (i + 1) * kPiece) <= part_size) held[i] = '1';

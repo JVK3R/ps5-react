@@ -59,6 +59,8 @@ private:
   int connection(const std::string& url, bool& reused);
   void drop(int id);
   int template_ = 0;
+  // PS4 Beta 4: the template for hosts with roots of their own (sce_http.cpp load_extra_roots).
+  int extra_template_ = 0;
   std::vector<Connection> connections_;
   std::uint64_t clock_ = 0;
   std::vector<char> buffer_;

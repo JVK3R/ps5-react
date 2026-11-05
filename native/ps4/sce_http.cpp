@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cctype>
 #include <cstring>
 #include <iterator>
 #include <mutex>
@@ -48,6 +49,7 @@ int sceHttpSetAcceptEncodingGZIPEnabled(int id, int enable);
 int sceHttpSetInflateGZIPEnabled(int id, int enable);
 int sceHttpSetResponseHeaderMaxSize(int id, std::size_t size);
 int sceHttpsEnableOption(int id, std::uint32_t flags);
+int sceHttpsLoadCert(int http, int count, const void* const* ca_list, const void* cert, const void* key);
 }
 
 namespace sce_http {
@@ -68,9 +70,152 @@ constexpr std::uint32_t kAborted = 0x80431080u;
 constexpr int kRedirects = 5;
 constexpr std::uint64_t kRedirectBody = 64 * 1024;
 
+// A certificate as libSceSsl takes it (SceSslData).
+struct SslData {
+  const char* ptr;
+  std::size_t size;
+};
+
+// PS4 Beta 4: roots the console's own list lacks, for the hosts that need them. 1fichier's chain ends at GlobalSign
+// Root R46 (2019), which firmware 11.00 does not trust ("SSL certificate not trusted"), so its pages never loaded; the
+// free download (app state/download-sources.js) reads them. Real-Debrid's ends at DigiCert Global Root G2, not known
+// to be on the list either. They are loaded into an HTTP context of their own that only those hosts use: whether
+// sceHttpsLoadCert adds to the console's list or replaces it, every other host keeps the console's. With them, two
+// roots those hosts' download servers may use. From curl's Mozilla bundle (cacert-2026-09-25.pem, the PS4 curl
+// build's), by SHA-256.
+struct Root {
+  const char* name;
+  const char* pem;
+};
+constexpr Root kExtraRoots[] = {
+    // GlobalSign Root R46, 4FA3126D8D3A11D1C4855A4F807CBAD6CF919D3A5A88B03BEA2C6372D93C40C9
+    {"GlobalSign Root R46",
+     "-----BEGIN CERTIFICATE-----\n"
+     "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\n"
+     "QEUxeCp6\n"
+     "-----END CERTIFICATE-----\n"},
+    // DigiCert Global Root G2, CB3CCBB76031E5E0138F8DD39A23F9DE47FFC35E43C1144CEA27D46A5AB1CB5F
+    {"DigiCert Global Root G2",
+     "-----BEGIN CERTIFICATE-----\n"
+     "MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBhMQswCQYDVQQG\n"
+     "EwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNlcnQuY29tMSAw\n"
+     "HgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBHMjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUx\n"
+     "MjAwMDBaMGExCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3\n"
+     "dy5kaWdpY2VydC5jb20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkq\n"
+     "hkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI2/Ou8jqJ\n"
+     "kTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx1x7e/dfgy5SDN67sH0NO\n"
+     "3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQq2EGnI/yuum06ZIya7XzV+hdG82MHauV\n"
+     "BJVJ8zUtluNJbd134/tJS7SsVQepj5WztCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyM\n"
+     "UNGPHgm+F6HmIcr9g+UQvIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQAB\n"
+     "o0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV5uNu\n"
+     "5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY1Yl9PMWLSn/pvtsr\n"
+     "F9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4NeF22d+mQrvHRAiGfzZ0JFrabA0U\n"
+     "WTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NGFdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBH\n"
+     "QRFXGU7Aj64GxJUTFy8bJZ918rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/\n"
+     "iyK5S9kJRaTepLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl\n"
+     "MrY=\n"
+     "-----END CERTIFICATE-----\n"},
+    // ISRG Root X1, 96BCEC06264976F37460779ACF28C5A7CFE8A3C0AAE11A8FFCEE05C0BDDF08C6
+    {"ISRG Root X1",
+     "-----BEGIN CERTIFICATE-----\n"
+     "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\n"
+     "m+kXQ99b21/+jh5Xos1AnX5iItreGCc=\n"
+     "-----END CERTIFICATE-----\n"},
+    // USERTrust RSA Certification Authority, E793C9B02FD8AA13E21C31228ACCB08119643B749C898964B1746D46C3D4CBD2
+    {"USERTrust RSA Certification Authority",
+     "-----BEGIN CERTIFICATE-----\n"
+     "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\n"
+     "Q+6IHdfGjjxDah2nGN59PRbxYvnKkKj9\n"
+     "-----END CERTIFICATE-----\n"}
+};
+bool extra_roots_host(const std::string& url) {
+  const std::size_t scheme = url.find("://");
+  const std::size_t start = scheme == std::string::npos ? 0 : scheme + 3;
+  std::string host = url.substr(start, url.find_first_of(":/?#", start) - start);
+  for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const auto under = [&](const char* domain) {
+    const std::size_t n = std::strlen(domain);
+    return host == domain || (host.size() > n + 1 && host.compare(host.size() - n, n, domain) == 0 && host[host.size() - n - 1] == '.');
+  };
+  return under("1fichier.com") || under("real-debrid.com");
+}
+
 std::mutex mutex;
 bool started = false;
 int net_pool = -1, ssl_context = -1, http_context = -1;
+// The context with the extra roots, or -1 (then those hosts go through http_context, and fail as before).
+int extra_context = -1;
 // app.json's userAgent, saying which console asks.
 std::string agent;
 
@@ -216,6 +361,58 @@ std::string describe(int code) {
   return std::string(words ? words : "HTTP library error") + " (" + hex + ")";
 }
 
+// A PEM's base64 body, decoded.
+static std::vector<unsigned char> der_of(const char* pem) {
+  std::string body(pem);
+  body = body.substr(body.find('\n') + 1);
+  body = body.substr(0, body.find("-----END"));
+  std::vector<unsigned char> der;
+  unsigned bits = 0;
+  int have = 0;
+  for (const char c : body) {
+    const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const char* at = c ? std::strchr(table, c) : nullptr;
+    if (!at) continue;
+    bits = bits << 6 | static_cast<unsigned>(at - table);
+    if ((have += 6) >= 8) der.push_back(static_cast<unsigned char>(bits >> (have -= 8)));
+  }
+  return der;
+}
+
+// The context for extra_roots_host's hosts, with kExtraRoots loaded: the first as PEM (with and without its closing NUL,
+// as Sony's samples differ), else as DER, and the others in the form it took. Each attempt is logged; if the first
+// takes in no form, those hosts stay on http_context.
+static void load_extra_roots() {
+  extra_context = sceHttpInit(net_pool, ssl_context, 1 << 20);
+  if (extra_context < 0) {
+    ps4_log::write("[PS4-REACT] http: no context for the extra roots: %s", describe(extra_context).c_str());
+    extra_context = -1;
+    return;
+  }
+  const char* names[] = {"PEM", "PEM with its NUL", "DER"};
+  int form = -1;
+  for (const Root& root : kExtraRoots) {
+    const std::vector<unsigned char> der = der_of(root.pem);
+    const std::size_t pem = std::strlen(root.pem);
+    const SslData forms[] = {{root.pem, pem}, {root.pem, pem + 1}, {reinterpret_cast<const char*>(der.data()), der.size()}};
+    for (int i = form < 0 ? 0 : form; i < static_cast<int>(std::size(forms)); ++i) {
+      const SslData* list[] = {&forms[i]};
+      const int rc = sceHttpsLoadCert(extra_context, 1, reinterpret_cast<const void* const*>(list), nullptr, nullptr);
+      ps4_log::write("[PS4-REACT] http: extra root %s as %s (%zu bytes): 0x%08x", root.name, names[i], forms[i].size,
+                     static_cast<unsigned>(rc));
+      if (rc >= 0) {
+        form = i;
+        break;
+      }
+      if (form >= 0) break;
+    }
+    if (form < 0) break;
+  }
+  if (form >= 0) return;
+  sceHttpTerm(extra_context);
+  extra_context = -1;
+}
+
 bool start(std::string& error) {
   std::lock_guard lock(mutex);
   if (started) return true;
@@ -233,9 +430,9 @@ bool start(std::string& error) {
     error = "sceNetPoolCreate failed: " + describe(net_pool);
     return false;
   }
-  // Room for the thirty or so connections the app keeps open (pictures, requests, downloads); smaller pools if the
-  // system refuses, down to about Sony's sample's sizes.
-  static constexpr std::pair<std::size_t, std::size_t> kPools[] = {{6 << 20, 6 << 20}, {2 << 20, 4 << 20}, {304 << 10, 512 << 10}};
+  // Room for the thirty or so connections the app keeps open (pictures, requests, downloads), and since PS4 Beta 4 an
+  // Archive.org download's 24 (network_sce.cpp); smaller pools if the system refuses, down to about Sony's sample's.
+  static constexpr std::pair<std::size_t, std::size_t> kPools[] = {{12 << 20, 12 << 20}, {6 << 20, 6 << 20}, {2 << 20, 4 << 20}, {304 << 10, 512 << 10}};
   int rc = -1;
   for (const auto& [ssl_pool, http_pool] : kPools) {
     if ((rc = init_libraries(ssl_pool, http_pool, error)) >= 0) {
@@ -250,6 +447,7 @@ bool start(std::string& error) {
     return false;
   }
   error.clear();
+  load_extra_roots();
   agent = PS5_REACT_USER_AGENT;
   if (const std::size_t ps5 = agent.find("(PS5)"); ps5 != std::string::npos) agent.replace(ps5, 5, "(PS4)");
   else agent += " (PS4)";
@@ -261,6 +459,8 @@ bool start(std::string& error) {
 void stop() {
   std::lock_guard lock(mutex);
   if (!started) return;
+  if (extra_context >= 0) sceHttpTerm(extra_context);
+  extra_context = -1;
   sceHttpTerm(http_context);
   sceSslTerm(ssl_context);
   sceNetPoolDestroy(net_pool);
@@ -280,31 +480,43 @@ void abort(int request) {
 Client::~Client() {
   for (const Connection& c : connections_) sceHttpDeleteConnection(c.id);
   if (template_ > 0) sceHttpDeleteTemplate(template_);
+  if (extra_template_ > 0) sceHttpDeleteTemplate(extra_template_);
 }
 
 // A keep-alive connection to the URL's origin: one this client opened before, or a new one (the least recently used
 // goes when there are too many). Negative is Sony's error code.
+// A template on `context`, set up as every request wants it; negative is Sony's error code.
+static int make_template(int context) {
+  const int made = sceHttpCreateTemplate(context, agent.c_str(), kHttpVersion11, 1);
+  if (made < 0) return made;
+  sceHttpSetConnectTimeOut(made, 15 * 1000 * 1000);
+  sceHttpSetSendTimeOut(made, 30 * 1000 * 1000);
+  sceHttpSetResolveTimeOut(made, 10 * 1000 * 1000);
+  sceHttpSetResolveRetry(made, 2);
+  // The bytes as the server sent them: downloads write the file itself, and ranges count raw bytes.
+  sceHttpSetAcceptEncodingGZIPEnabled(made, 0);
+  sceHttpSetInflateGZIPEnabled(made, 0);
+  sceHttpSetResponseHeaderMaxSize(made, 64 * 1024);
+  // On in Sony's defaults; said again, since without it no request to Cloudflare or GitHub gets past the handshake.
+  if (const int rc = sceHttpsEnableOption(made, kHttpsSni); rc < 0)
+    ps4_log::write("[PS4-REACT] http: SNI option 0x%08x", static_cast<unsigned>(rc));
+  return made;
+}
+
 int Client::connection(const std::string& url, bool& reused) {
   reused = false;
-  if (template_ <= 0) {
-    template_ = sceHttpCreateTemplate(http_context, agent.c_str(), kHttpVersion11, 1);
-    if (template_ < 0) {
-      const int code = template_;
-      template_ = 0;
+  // PS4 Beta 4: a host that needs a root the console lacks goes through the context that has it (load_extra_roots).
+  const bool extra = extra_context >= 0 && extra_roots_host(url);
+  int& chosen = extra ? extra_template_ : template_;
+  if (chosen <= 0) {
+    chosen = make_template(extra ? extra_context : http_context);
+    if (chosen < 0) {
+      const int code = chosen;
+      chosen = 0;
       return code;
     }
-    sceHttpSetConnectTimeOut(template_, 15 * 1000 * 1000);
-    sceHttpSetSendTimeOut(template_, 30 * 1000 * 1000);
-    sceHttpSetResolveTimeOut(template_, 10 * 1000 * 1000);
-    sceHttpSetResolveRetry(template_, 2);
-    // The bytes as the server sent them: downloads write the file itself, and ranges count raw bytes.
-    sceHttpSetAcceptEncodingGZIPEnabled(template_, 0);
-    sceHttpSetInflateGZIPEnabled(template_, 0);
-    sceHttpSetResponseHeaderMaxSize(template_, 64 * 1024);
-    // On in Sony's defaults; said again, since without it no request to Cloudflare or GitHub gets past the handshake.
-    if (const int rc = sceHttpsEnableOption(template_, kHttpsSni); rc < 0)
-      ps4_log::write("[PS4-REACT] http: SNI option 0x%08x", static_cast<unsigned>(rc));
   }
+  const int template_id = chosen;
   const std::string origin = origin_of(url);
   for (Connection& c : connections_)
     if (c.origin == origin) {
@@ -317,7 +529,7 @@ int Client::connection(const std::string& url, bool& reused) {
                                    [](const Connection& a, const Connection& b) { return a.used < b.used; });
     drop(oldest->id);
   }
-  const int id = sceHttpCreateConnectionWithURL(template_, url.c_str(), 1);
+  const int id = sceHttpCreateConnectionWithURL(template_id, url.c_str(), 1);
   if (id < 0) return id;
   connections_.push_back({origin, id, ++clock_});
   return id;

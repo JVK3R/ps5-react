@@ -149,6 +149,13 @@ int sceHttpsEnableOption(int, std::uint32_t flags) {
   calls.push_back("https option " + hex(flags));
   return 0;
 }
+// PS4 Beta 4: the extra roots (sce_http.cpp load_extra_roots), taken as PEM.
+int sceHttpsLoadCert(int http, int count, const void* const* ca_list, const void*, const void*) {
+  struct Data { const char* ptr; std::size_t size; };
+  const Data& first = *static_cast<const Data*>(ca_list[0]);
+  calls.push_back("load cert " + std::to_string(count) + " on " + std::to_string(http) + (std::string(first.ptr, 27) == "-----BEGIN CERTIFICATE-----" ? " pem" : " der"));
+  return 0;
+}
 }
 
 namespace {
@@ -178,10 +185,12 @@ int main() {
     ssl_pool_limit = 2u << 20;
     std::string error;
     const bool ok = sce_http::start(error);
+    // PS4 Beta 4: 12 MiB pools tried first; then the extra roots' own context, its four roots as PEM.
     const std::vector<std::string> expected = {"load 0x8000001c", "load 0x8000000b", "load 0x8000000a", "net pool 1024",
-                                               "ssl 6144", "ssl 2048", "http 4096"};
+                                               "ssl 12288", "ssl 6144", "ssl 2048", "http 4096", "http 1024",
+                                               "load cert 1 on 3 pem", "load cert 1 on 3 pem", "load cert 1 on 3 pem", "load cert 1 on 3 pem"};
     check(ok && error.empty() && calls == expected,
-          "start: the modules in the order they need each other, then the largest pools the system gives (" + error + ")");
+          "start: the modules in the order they need each other, then the largest pools the system gives, then the extra roots (" + error + ")");
   }
   {
     reset();

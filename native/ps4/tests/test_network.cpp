@@ -318,6 +318,21 @@ int main(int argc, char** argv) {
               " " + s.error + ")");
   }
   {
+    // 0.1.3: a server answering HTTP 429 beyond two connections at once: the refused connections stop, and the rest
+    // bring the file in without a single retry (before, each 429 was a retry, until a piece ran out of them). How many
+    // stay depends on timing: the last one fetching always does.
+    auto r = download("/crowded", dir + "/crowded.bin");
+    r.sha256 = digest;
+    unsigned most = 0;
+    const auto s = run(r, [&](const network::Snapshot& snapshot) {
+      most = std::max(most, snapshot.connections);
+      return false;
+    });
+    check(s.state == "completed" && file_sha(dir + "/crowded.bin") == digest && s.retries == 0,
+          "HTTP 429 to a crowd: connections step back, " + std::to_string(most) + " at most, " + std::to_string(s.retries) +
+              " retries (" + s.state + " " + s.error + ")");
+  }
+  {
     const auto s = run(download("/file", whole));
     check(s.state == "failed" && s.error.find("destination already exists") == 0, "an existing destination is refused (" + s.error + ")");
   }

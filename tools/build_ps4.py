@@ -212,7 +212,9 @@ def main():
     icon = app_dir / "sce_sys/icon0.png"
     shutil.copy2(icon if icon.exists() else samples / "sce_sys/icon0.png", stage / "sce_sys/icon0.png")
     sfo = stage / "sce_sys/param.sfo"
-    version = config["version"].split(".")
+    # The PS4 build counts its own versions (app.json "ps4Version"), apart from the PS5's: each beta's package must
+    # read newer than the one installed for the console to take it over that one (Beta 4 is 01.14).
+    version = config.get("ps4Version", config["version"]).split(".")
     app_ver = f"{int(version[0]):02d}.{int(version[1]) % 100:02d}"
     pkgtool = [tools / "PkgTool.Core"]
     # PkgTool.Core is .NET Core 3.1: no ICU, and OpenSSL 1.1 where the system has only 3 (OPENSSL11_DIR, or

@@ -171,10 +171,12 @@ struct Screen {
   }
 };
 
-// The DualShock 4: the state the runtime polls, and the presses it hears as actions (directions repeat).
+// The DualShock 4: the state the runtime polls, and the presses it hears as actions (directions repeat). PS4 test
+// build 11: the left stick moves as the D-pad does.
 struct Controller {
   int handle = -1;
   std::uint32_t held = 0;
+  std::uint32_t stick_bit = 0;
   const char* repeating = nullptr;
   std::int64_t next_repeat = 0;
   bool l2_down = false, r2_down = false;
@@ -211,6 +213,19 @@ struct Controller {
     {ORBIS_PAD_BUTTON_OPTIONS, HostAction::options},
   };
 
+  // The left stick as a D-pad direction: past half way on its stronger axis, kept until that axis is back under a
+  // third, so a stick resting off centre neither drifts nor flickers between two directions.
+  std::uint32_t stick_direction(float x, float y) {
+    const float along = stick_bit == ORBIS_PAD_BUTTON_UP ? -y : stick_bit == ORBIS_PAD_BUTTON_DOWN ? y
+                      : stick_bit == ORBIS_PAD_BUTTON_LEFT ? -x : stick_bit == ORBIS_PAD_BUTTON_RIGHT ? x : 0.0f;
+    if (stick_bit && along > 0.33f) return stick_bit;
+    stick_bit = 0;
+    if (std::max(std::abs(x), std::abs(y)) > 0.5f)
+      stick_bit = std::abs(x) > std::abs(y) ? (x > 0 ? ORBIS_PAD_BUTTON_RIGHT : ORBIS_PAD_BUTTON_LEFT)
+                                            : (y > 0 ? ORBIS_PAD_BUTTON_DOWN : ORBIS_PAD_BUTTON_UP);
+    return stick_bit;
+  }
+
   // Reads the pad; `act` hears each action pressed this frame, and a held direction again every 110 ms
   // after a 350 ms pause.
   template <typename Act> GamepadState read(std::int64_t now, Act act) {
@@ -218,6 +233,7 @@ struct Controller {
     OrbisPadData data{};
     if (handle < 0 || scePadReadState(handle, &data) != 0 || !data.connected) {
       held = 0;
+      stick_bit = 0;
       repeating = nullptr;
       return state;
     }
@@ -230,8 +246,10 @@ struct Controller {
     state.r2 = data.analogButtons.r2 / 255.0f;
     for (std::uint32_t i = 0; i < std::size(kBits); ++i)
       if (data.buttons & kBits[i]) state.buttons |= 1u << i;
-    const std::uint32_t pressed = data.buttons & ~held;
-    held = data.buttons;
+    // The buttons as actions hear them: the stick's direction with the D-pad's (the state above keeps the real ones).
+    const std::uint32_t buttons = data.buttons | stick_direction(state.left_x, state.left_y);
+    const std::uint32_t pressed = buttons & ~held;
+    held = buttons;
     for (const auto& [bit, action] : kActions) {
       if (!(pressed & bit)) continue;
       act(action_name(action));
@@ -251,7 +269,7 @@ struct Controller {
     if (repeating) {
       bool still = false;
       for (const auto& [bit, action] : kActions)
-        if (action_name(action) == repeating) still = data.buttons & bit;
+        if (action_name(action) == repeating) still = buttons & bit;
       if (!still) repeating = nullptr;
       else if (now >= next_repeat) {
         next_repeat = now + 110000;
