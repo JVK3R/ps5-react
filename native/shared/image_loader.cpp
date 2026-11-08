@@ -561,7 +561,13 @@ public:
 
 private:
   static constexpr char kMagic[8] = {'P', '5', 'R', 'I', 'M', 'G', '0', '1'};
+  // MODIFIED (Jobee'sLair for PS4, Beta 5): a month on the PS4, whose pictures are store covers that don't change (a
+  // week fetched every cover again each week); a week on the PS5.
+#if PS5_REACT_SCE_HTTP
+  static constexpr std::int64_t kMaxAgeSeconds = 30 * 24 * 3600;
+#else
   static constexpr std::int64_t kMaxAgeSeconds = 7 * 24 * 3600;
+#endif
   struct Header { char magic[8]; std::int64_t fetched; std::uint32_t url_size, reserved; };
   struct File { std::string name; std::size_t size; std::int64_t used; };
 

@@ -97,15 +97,32 @@ bool read_dir(const char* real_path, void (*visit)(const char* name, void* user)
   return true;
 }
 
+// The user partition as ShellCore counts it (what the PS4's own Storage screen shows), for the internal drive when
+// fstatfs is refused to the app ("not permitted", which Beta 4 read as endless room: no space check at all).
+extern "C" int sceShellCoreUtilGetFreeSizeOfUserPartition(std::uint64_t* free_bytes, std::uint64_t* raw_bytes);
+extern "C" int sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition(std::uint64_t* total_bytes, std::uint64_t* unused);
+
+static bool user_partition(double& total, double& free) {
+  std::uint64_t free_now[2] = {0, 0}, raw[2] = {0, 0}, size[2] = {0, 0}, unused[2] = {0, 0};
+  if (sceShellCoreUtilGetFreeSizeOfUserPartition(free_now, raw) != 0 ||
+      sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition(size, unused) != 0 || !size[0])
+    return false;
+  total = double(size[0]);
+  free = double(free_now[0]);
+  return true;
+}
+
 // The drive's size and the room an app may still use, as the download queue checks before and during a download.
 bool disk_usage(const char* path, double& total, double& free) {
+  const bool internal = !std::strncmp(path, "/data", 5) || !std::strncmp(path, "/user", 5);
   const int fd = open(path, O_RDONLY);
-  if (fd < 0) return false;
+  if (fd < 0) return internal && user_partition(total, free);
   FreebsdStatfs info{};
   const int result = ps4_fstatfs(fd, &info);
   const int error = errno;
   close(fd);
   if (result != 0 || info.version != 0x20030518 || !info.block_size) {
+    if (internal && user_partition(total, free)) return true;
     errno = result != 0 ? error : EIO;
     return false;
   }

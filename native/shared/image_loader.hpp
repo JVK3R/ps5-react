@@ -23,7 +23,14 @@ constexpr std::size_t kMaxEncodedBytes = 4 * 1024 * 1024;
 // Encoded bytes kept by URL, so the same image drawn at another size decodes without a fetch.
 constexpr std::size_t kEncodedCacheBytes = 4 * 1024 * 1024;
 // Encoded responses kept on disk between launches; entries older than a week are fetched again.
+// MODIFIED (Jobee'sLair for PS4, Beta 5): 512 MB on the PS4, room for every cover of its lists (about 6,000 pictures),
+// so browsing More titles no longer pushes covers out to be fetched again (6.9 million proxied pictures a day on
+// 8 November 2026, a Worker request each). The PS5 keeps 256 MB.
+#if PS5_REACT_SCE_HTTP
+constexpr std::size_t kDiskCacheBytes = 512 * 1024 * 1024;
+#else
 constexpr std::size_t kDiskCacheBytes = 256 * 1024 * 1024;
+#endif
 // While memory is held (see hold_memory), the heap is above kPressurePercent of its size, or for a minute
 // after a decode ran out of heap, unused decoded images are kept to kLowCacheBytes and encoded bytes to
 // kLowEncodedBytes; a decode that would take the heap past kCeilingPercent is refused and tried again

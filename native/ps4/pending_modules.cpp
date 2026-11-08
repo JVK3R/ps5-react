@@ -50,6 +50,4 @@ JSValue ps5_react_lan_api(JSContext* ctx) { return pending(ctx, "lan", {"broadca
 // The local server: shared/http_server_api.cpp (random bytes from native/ps4/random_bytes.c).
 JSValue ps5_react_video_api(JSContext* ctx) { return pending(ctx, "video", {"open", "close", "poll"}); }
 JSValue ps5_react_audio_output_api(JSContext* ctx) { return pending(ctx, "audioOutput", {"capabilities"}); }
-JSValue ps5_react_keyboard_api(JSContext* ctx) {
-  return pending(ctx, "keyboard", {"available", "open", "close", "isOpen", "poll"});
-}
+// The keyboard: native/ps4/keyboard.cpp and shared/keyboard_api.cpp (Beta 5).

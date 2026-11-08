@@ -12,6 +12,7 @@
 #include "host_api.hpp"
 #include "image_loader.hpp"
 #include "js_heap.hpp"
+#include "keyboard.hpp"
 #include "network.hpp"
 #include "packages.hpp"
 #include "ps4_log.hpp"
@@ -419,11 +420,16 @@ int main() {
     const std::int64_t start = now_us();
     if (const char* line = stats.start_frame(start)) ps4_log::write("[PS4-REACT] %s", line);
     er_set_raster_deferred(true);
-    const GamepadState state = controller.read(start, [](const char* action) {
+    // Beta 5: the system keyboard, followed once a frame. While it is up the controller is the keyboard's: the pad is
+    // still read (so the Cross that confirms it is held, not a press, when the app has it back), its actions dropped.
+    keyboard::tick();
+    const bool typing = keyboard::is_open();
+    const GamepadState read_state = controller.read(start, [typing](const char* action) {
+      if (typing) return;
       gc_scheduler.input(now_us());
       call_global("__ps5ReactDispatch", action);
     });
-    ps5_react_set_gamepad(state);
+    ps5_react_set_gamepad(typing ? GamepadState{} : read_state);
     stats.lap(FrameStats::input, now_us());
     er_perf_phase_begin(ER_PERF_PHASE_JS);
     er_runtime_pump();

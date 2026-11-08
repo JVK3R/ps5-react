@@ -56,7 +56,9 @@ def ports(toolchain, llvm):
     build.mkdir(parents=True, exist_ok=True)
     cflags = ["--target=x86_64-pc-freebsd12-elf", "-fPIC", "-funwind-tables", f"--sysroot={toolchain}",
               "-isystem", str(ROOT / "native/ps4/include"), "-isystem", str(toolchain / "include"),
-              "-D_DEFAULT_SOURCE", "-DORBIS=1", "-O2"]
+              "-D_DEFAULT_SOURCE", "-DORBIS=1", "-O2",
+              # No folder of the machine that built it in the program.
+              f"-ffile-prefix-map={ROOT}=ps5-react", f"-ffile-prefix-map={toolchain}=toolchain", f"-ffile-prefix-map={Path.home()}=~"]
     env = dict(os.environ, OO_PS4_TOOLCHAIN=str(toolchain))
 
     zlib = source("zlib")

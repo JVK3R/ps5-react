@@ -140,12 +140,12 @@ def main():
     ports = None if sce else ps4_ports.ports(tc, llvm)
     network_sources = ("sce_http.cpp", "network_sce.cpp") if sce else ("network_platform.cpp", "netdb.c", "random_compat.c")
     sources = [*(ROOT / "native/ps4" / n for n in ("native_host.cpp", "host_platform.cpp", "pending_modules.cpp", "app_pack.cpp",
-                                                   "package_installer.cpp", "goldhen.cpp", "service_host.cpp", "archive_service.cpp", "clock_compat.c", "file_compat.c", "memory_compat.c", "crash_log.c", "cxa_guard.cpp",
+                                                   "package_installer.cpp", "goldhen.cpp", "service_host.cpp", "archive_service.cpp", "keyboard.cpp", "clock_compat.c", "file_compat.c", "memory_compat.c", "crash_log.c", "cxa_guard.cpp",
                                                    "random_bytes.c", "new_compat.cpp", *network_sources)),
                *(shared / (n + ".cpp") for n in ("host_api", "removals", "copies", "disk_probes", "text_shaper", "package_api",
                                                  "render_workers", "damage_tracker", "js_heap", "sound_api", "frame_stats",
                                                  *(() if sce else ("network",)), "network_api", "image_loader", "image_api",
-                                                 "http_server", "http_server_api")),
+                                                 "http_server", "http_server_api", "keyboard_api")),
                hui / "src/audio/mixer.cpp", layout / "assets.generated.c", layout / "sounds.generated.c", bundle_c,
                *harfbuzz_sources, sb / "Source/SheenBidi.c"]
     includes = [ROOT / "native/ps4", ROOT / "native/ps4/include", shared, hui / "src", generated, er / "engine/include",
@@ -154,7 +154,9 @@ def main():
     # _DEFAULT_SOURCE: musl shows POSIX (nanosleep, CLOCK_MONOTONIC) to a strict -std=c++20 only when asked.
     target = ["--target=x86_64-pc-freebsd12-elf", "-fPIC", "-funwind-tables", "-fno-omit-frame-pointer", "-DORBIS=1",
               "-D_DEFAULT_SOURCE", f"-DPS4_REACT_TITLE=\"{title}\"",
-              *(("-DPS5_REACT_SCE_HTTP=1",) if sce else ()), f"--sysroot={tc}"]
+              *(("-DPS5_REACT_SCE_HTTP=1",) if sce else ()), f"--sysroot={tc}",
+              # No folder of the machine that built it in the program (asserts keep their file's name only).
+              f"-ffile-prefix-map={ROOT}=ps5-react", f"-ffile-prefix-map={tc}=toolchain", f"-ffile-prefix-map={Path.home()}=~"]
     objects = []
     for i, path in enumerate(sources):
         obj = build / "obj" / f"{i}-{path.name}.o"
@@ -184,7 +186,7 @@ def main():
          *objects, engine / "liber-software.a", engine / "bridge/liber-bridge-quickjs.a",
          engine / "bridge/engine/libembedded-react.a", engine / "_deps/quickjs-build/libqjs.a",
          *network_link, "-lc", "-lkernel", "-lc++", "-lSceVideoOut", "-lScePad", "-lSceUserService", "-lSceSystemService",
-         "-lSceNet", "-lSceSysmodule", "-lSceBgft", "-lSceLncUtil", tc / "lib/crt1.o", "-o", elf], log=build / "link.log")
+         "-lSceNet", "-lSceSysmodule", "-lSceBgft", "-lSceLncUtil", "-lSceShellCoreUtil", "-lSceImeDialog", tc / "lib/crt1.o", "-o", elf], log=build / "link.log")
     # native/ps4/clock_compat.c turns libkernel's timeout (FreeBSD's ETIMEDOUT, 60) into the 110 the toolchain's libc++
     # was built to expect. A libc++ that expects 60 would make every timeout fatal through that shim instead.
     timed_wait = build / "timed-wait.dis"
@@ -202,8 +204,10 @@ def main():
     (stage / "sce_sys/about").mkdir(parents=True)
     (stage / "sce_module").mkdir()
     tools = tc / "bin/linux"
-    run([tools / "create-fself", f"-in={elf}", f"-out={build / 'eboot.oelf'}", "--eboot", stage / "eboot.bin",
-         "--paid", "0x3800000000000011"], log=build / "fself.log")
+    # From the build folder, by bare names: create-fself writes the path it is given into the program, and no folder of
+    # the machine that built it may be in a package.
+    run([tools / "create-fself", f"-in={elf.name}", "-out=eboot.oelf", "--eboot", "pkg/eboot.bin",
+         "--paid", "0x3800000000000011"], log=build / "fself.log", cwd=build)
     # The toolchain's stand-in libc and Fios2 modules, which a homebrew package carries (OpenOrbis 0.5).
     samples = tc / "samples/hello_world"
     for name in ("libc.prx", "libSceFios2.prx"):
@@ -223,8 +227,10 @@ def main():
     tool_env = dict(env, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT="1",
                     LD_LIBRARY_PATH=":".join(filter(None, [openssl11, env.get("LD_LIBRARY_PATH")])))
     run([*pkgtool, "sfo_new", sfo], env=tool_env)
+    # ATTRIBUTE 0x2: Cross confirms in the system's own dialogs, as everywhere in the app. Without it the PS4's keyboard
+    # (native/ps4/keyboard.cpp, Beta 5) took Circle to type and Cross to close: it shut as the player tried to type.
     for key, kind, size, value in (("APP_TYPE", "Integer", 4, "1"), ("APP_VER", "Utf8", 8, app_ver),
-                                   ("ATTRIBUTE", "Integer", 4, "0"), ("CATEGORY", "Utf8", 4, "gd"),
+                                   ("ATTRIBUTE", "Integer", 4, "2"), ("CATEGORY", "Utf8", 4, "gd"),
                                    ("CONTENT_ID", "Utf8", 48, content), ("DOWNLOAD_DATA_SIZE", "Integer", 4, "0"),
                                    ("SYSTEM_VER", "Integer", 4, "0"), ("TITLE", "Utf8", 128, config["name"]),
                                    ("TITLE_ID", "Utf8", 12, title), ("VERSION", "Utf8", 8, app_ver)):

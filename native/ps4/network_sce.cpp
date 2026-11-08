@@ -747,8 +747,11 @@ void run_download(Job& job, sce_http::Client& client) {
                      resume.identity == identity_of(r) && static_cast<std::uint64_t>(part.st_size) <= resume.total;
   if (!saved) resume = Resume{identity_of(r), {}, 0, {}};
   // Read too: a CRC-32 check reads back what an earlier session wrote.
-  const int fd = open(partial.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0644);
+  // Open to every app (0666, whatever the umask): the background service (JoRAR, another app) takes a download over
+  // from where this one stopped, and Beta 4's 0644 refused it (errno 13 on most players' consoles).
+  const int fd = open(partial.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0666);
   if (fd < 0) return fail(job, system_error("open partial file (parent must exist)"));
+  fchmod(fd, 0666);
   struct Closer { int fd; ~Closer() { if (fd >= 0) close(fd); } } closer{fd};
   std::uint64_t parallel_total = 0;
   std::uint32_t parallel_crc = 0;
